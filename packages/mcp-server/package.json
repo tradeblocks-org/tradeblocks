@@ -168,6 +168,10 @@
     "server",
     "dist",
     "src",
+    "!src/**/*.js",
+    "!src/**/*.js.map",
+    "!src/**/*.mjs",
+    "!src/**/*.cjs",
     "agent-skills"
   ],
   "keywords": [
