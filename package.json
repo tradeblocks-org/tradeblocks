@@ -122,6 +122,9 @@
     "maplibre-gl": "6.4.1",
     "@babel/core": "^7.29.1",
     "postcss": "^8.5.18",
-    "minimatch": "^10.2.6"
+    "minimatch": "^10.2.6",
+    "cross-spawn": "^7.1.2",
+    "tar": ">=8.0.2",
+    "ws": ">=8.23.0"
   }
 }
