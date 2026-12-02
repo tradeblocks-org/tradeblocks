@@ -20,9 +20,9 @@ import {
 } from "../../../fixtures/market-stores/build-fixture.ts";
 import type { ContractRow, QuoteRow } from "../../../../src/market/stores/types.ts";
 
-const DATE = "2024-01-15";
+const DATE = "2024-01-16";
 const EXPIRATION = "2024-01-23";
-const DTE = 8;
+const DTE = 7;
 
 /**
  * Build the same chain + quote rows used in A3 so both stores see identical
@@ -87,7 +87,7 @@ function buildFixtureRows(): { chainRows: ContractRow[]; quoteRows: QuoteRow[] }
 
 /**
  * Set up a Parquet-backed quote store with chain rows and minute quotes seeded
- * for SPX on 2024-01-15. Writes hit the fixture's tmp directory as Hive-
+ * for SPX on 2024-01-16. Writes hit the fixture's tmp directory as Hive-
  * partitioned Parquet files.
  */
 async function setUpParquetStoreWithFixtures(): Promise<{

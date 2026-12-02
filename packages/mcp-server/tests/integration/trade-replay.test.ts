@@ -496,14 +496,26 @@ describe("replay_trade integration", () => {
       `);
 
       // 09:32 and 09:34 priced; 09:33 reported as bid=ask=0.
+      // Plant the legacy 0/0 row via writeFromSelect so this test exercises
+      // replay's read-side handling rather than writeQuotes' write-side guard.
       await seedOptionQuotes("SPY250117C00470000", "SPY", [SPY_470C_BARS[0], SPY_470C_BARS[2]]);
       const existing = (
         await stores.quote.readQuotes(["SPY250117C00470000"], "2025-01-17", "2025-01-17")
       ).get("SPY250117C00470000")!;
-      await stores.quote.writeQuotes("SPY", "2025-01-17", [
+      const valuesSql = [
         ...existing,
         { occ_ticker: "SPY250117C00470000", timestamp: "2025-01-17 09:33", bid: 0, ask: 0 },
-      ]);
+      ]
+        .map((q) => {
+          const [qdate, qtime] = q.timestamp.split(" ");
+          return `('SPY', '${qdate}', '${q.occ_ticker}', '${qtime}', ${q.bid}::DOUBLE, ${q.ask}::DOUBLE, ${(q.bid + q.ask) / 2}::DOUBLE, NULL::BIGINT, NULL::VARCHAR)`;
+        })
+        .join(", ");
+      const { rowCount } = await stores.quote.writeFromSelect(
+        { underlying: "SPY", date: "2025-01-17" },
+        `SELECT * FROM (VALUES ${valuesSql}) t(underlying, date, ticker, time, bid, ask, mid, last_updated_ns, source)`,
+      );
+      expect(rowCount).toBe(3);
 
       const result = await handleReplayTrade(
         { block_id: "test-block", trade_index: 0, multiplier: 100 },
