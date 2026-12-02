@@ -105,6 +105,24 @@ export const analyzeExitTriggersSchema = z.object({
   trade_index: z.number().optional(),
   open_date: z.string().optional(),
   close_date: z.string().optional(),
+  open_time: z
+    .string()
+    .optional()
+    .describe(
+      "Trade entry time HH:MM ET. The P&L path starts at the first bar at or after this time " +
+        "on open_date. Optional for explicit-leg mode (defaults to the first available bar on " +
+        "open_date, with clockNote disclosing the omitted clock); auto-resolved from the " +
+        "tradelog's time_opened in tradelog mode.",
+    ),
+  close_time: z
+    .string()
+    .optional()
+    .describe(
+      "Trade close time HH:MM ET. The P&L path ends at the last bar at or before this time " +
+        "on close_date. Optional for explicit-leg mode (defaults to the last available bar on " +
+        "close_date, with clockNote disclosing the omitted clock); auto-resolved from the " +
+        "tradelog's time_closed in tradelog mode.",
+    ),
   multiplier: z.number().default(100),
 
   triggers: z.array(triggerConfigSchema).describe("Exit triggers to evaluate against the P&L path"),
@@ -237,6 +255,32 @@ async function fetchPriceMap(
   return map;
 }
 
+function buildExplicitLegClockNote(openTime?: string, closeTime?: string): string | undefined {
+  if (!openTime && !closeTime) {
+    return (
+      "Explicit-leg clocks not supplied (open_time, close_time): screened full open_date " +
+      "through close_date bars without entry or close time truncation."
+    );
+  }
+  if (!openTime) {
+    return (
+      "Explicit-leg entry clock not supplied (open_time): screened from the first available " +
+      "bar on open_date through close_time."
+    );
+  }
+  if (!closeTime) {
+    return (
+      "Explicit-leg close clock not supplied (close_time): screened from open_time through " +
+      "the last available bar on close_date."
+    );
+  }
+  return undefined;
+}
+
+export type AnalyzeExitTriggersToolResult = ReturnType<typeof analyzeExitTriggers> & {
+  clockNote?: string;
+};
+
 // ---------------------------------------------------------------------------
 // handleAnalyzeExitTriggers
 // ---------------------------------------------------------------------------
@@ -246,13 +290,15 @@ export async function handleAnalyzeExitTriggers(
   baseDir: string,
   stores: MarketStores,
   injectedConn?: import("@duckdb/node-api").DuckDBConnection,
-): Promise<ReturnType<typeof analyzeExitTriggers>> {
+): Promise<AnalyzeExitTriggersToolResult> {
   const {
     legs: inputLegs,
     block_id,
     trade_index,
     open_date,
     close_date,
+    open_time,
+    close_time,
     multiplier,
     triggers,
     actual_exit_timestamp,
@@ -267,6 +313,8 @@ export async function handleAnalyzeExitTriggers(
       trade_index,
       open_date,
       close_date,
+      open_time,
+      close_time,
       multiplier,
       format: "full",
       close_at: "trade",
@@ -366,13 +414,20 @@ export async function handleAnalyzeExitTriggers(
   }));
 
   // 6. Run the pure analysis engine
-  return analyzeExitTriggers({
+  const analysisResult = analyzeExitTriggers({
     pnlPath,
     legs: replayLegs,
     triggers: exitTriggers,
     actualExitTimestamp: actual_exit_timestamp,
     legGroups: legGroupConfigs,
   });
+
+  const clockNote =
+    inputLegs && inputLegs.length > 0
+      ? buildExplicitLegClockNote(open_time, close_time)
+      : undefined;
+
+  return clockNote ? { ...analysisResult, clockNote } : analysisResult;
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +563,9 @@ export function registerExitAnalysisTools(
         "-- provide block_id + trade_index or explicit legs. Evaluates 14 trigger types " +
         "(profit target, stop loss, trailing stop, DTE, DIT, clock time, underlying move, " +
         "delta, VIX moves, S/L ratio) against minute-by-minute P&L path with greeks. " +
+        "In explicit-leg mode, pass optional open_time and close_time (HH:MM ET) to bound the " +
+        "evaluation window; when either is omitted, full open_date/close_date bars are screened " +
+        "and disclosed in clockNote. " +
         "Reads VIX/VIX9D/underlying bars from SpotStore (cache only); triggers that need " +
         "missing data are silently skipped. Use the data-pipeline tools to backfill cache.",
       inputSchema: analyzeExitTriggersSchema,
@@ -516,7 +574,9 @@ export function registerExitAnalysisTools(
       try {
         const result = await handleAnalyzeExitTriggers(params, baseDir, stores);
 
-        const summary = result.overall.summary;
+        const summary = result.clockNote
+          ? `${result.overall.summary} Note: ${result.clockNote}`
+          : result.overall.summary;
         return createToolOutput(summary, result);
       } catch (error) {
         return {
