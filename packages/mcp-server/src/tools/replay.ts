@@ -80,6 +80,14 @@ export const replayTradeSchema = z.object({
         "on open_date. Optional for hypothetical mode (defaults to the first available bar); " +
         "auto-resolved from the tradelog's time_opened in tradelog mode.",
     ),
+  close_time: z
+    .string()
+    .optional()
+    .describe(
+      "Trade close time HH:MM ET. When close_at is 'trade' (default), the P&L path ends at the " +
+        "last bar at or before this time on close_date. Optional for hypothetical mode (defaults " +
+        "to the last available bar); auto-resolved from the tradelog's time_closed in tradelog mode.",
+    ),
   multiplier: z
     .number()
     .default(100)
@@ -96,8 +104,9 @@ export const replayTradeSchema = z.object({
     .enum(["trade", "expiry"])
     .default("trade")
     .describe(
-      "When to end the P&L path: 'trade' (default) truncates at the trade's actual close time, " +
-        "'expiry' shows full path through option expiry. Only applies to tradelog mode.",
+      "When to end the P&L path: 'trade' (default) truncates at the trade's close time " +
+        "(tradelog time_closed, or close_time in hypothetical mode), " +
+        "'expiry' shows the full path through close_date / option expiry.",
     ),
   skip_quotes: z
     .boolean()
@@ -190,7 +199,14 @@ export async function handleReplayTrade(
   stores: MarketStores,
   injectedConn?: import("@duckdb/node-api").DuckDBConnection,
 ): Promise<ReplayResult> {
-  const { legs: inputLegs, block_id, trade_index, multiplier, close_at, skip_quotes } = params;
+  const {
+    legs: inputLegs,
+    block_id,
+    trade_index,
+    multiplier,
+    close_at = "trade",
+    skip_quotes,
+  } = params;
   let { open_date, close_date } = params;
   let tradeOpenTimestamp: string | undefined; // "YYYY-MM-DD HH:MM" when the trade was entered
   let tradeCloseTimestamp: string | undefined; // "YYYY-MM-DD HH:MM" when trade actually closed
@@ -217,6 +233,9 @@ export async function handleReplayTrade(
 
     if (params.open_time) {
       tradeOpenTimestamp = `${open_date} ${params.open_time.slice(0, 5)}`;
+    }
+    if (params.close_time) {
+      tradeCloseTimestamp = `${close_date} ${params.close_time.slice(0, 5)}`;
     }
   } else if (block_id !== undefined && trade_index !== undefined) {
     // ----- Mode B: Tradelog replay -----
@@ -565,6 +584,13 @@ export async function handleReplayTrade(
   // This ensures decompose_greeks and exit triggers only analyze the actual holding period
   if (close_at === "trade" && tradeCloseTimestamp && fullPath.length > 0) {
     const truncIdx = fullPath.findIndex((p) => p.timestamp > tradeCloseTimestamp!);
+    if (truncIdx === 0) {
+      throw new Error(
+        `Replay unavailable: no usable option quotes at or before close ${tradeCloseTimestamp}` +
+          (tradeOpenTimestamp ? ` (at or after entry ${tradeOpenTimestamp})` : "") +
+          ` for ${replayLegs.map((leg) => leg.occTicker).join(", ")}.`,
+      );
+    }
     if (truncIdx > 0) {
       fullPath = fullPath.slice(0, truncIdx);
       // Recompute MFE/MAE/totalPnl on truncated path
@@ -640,7 +666,8 @@ export function registerReplayTools(
         "explicit SPX legs and other tradelogs replay the SPX monthly, which is never substituted. " +
         "Use the data-pipeline tools to backfill cache. " +
         "Returns minute-by-minute P&L path with MFE (Maximum Favorable Excursion) and MAE (Maximum Adverse Excursion). " +
-        "Two modes: (A) Hypothetical — provide explicit legs with strikes, expiry, entry prices. " +
+        "Two modes: (A) Hypothetical — provide explicit legs with strikes, expiry, entry prices " +
+        "(optional open_time/close_time HH:MM ET bound the path). " +
         "(B) Tradelog — provide block_id + trade_index to replay an existing trade from your data.",
       inputSchema: replayTradeSchema,
     },
