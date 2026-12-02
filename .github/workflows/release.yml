@@ -128,21 +128,33 @@ jobs:
           trap 'rm -f "$ERR_FILE"' EXIT
           if META=$(npm view "tradeblocks-mcp@${VERSION}" --json 2>"$ERR_FILE"); then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            PUBLISHED_HEAD=$(printf '%s' "$META" | node -e "const fs=require('fs'); const d=JSON.parse(fs.readFileSync(0,'utf8')); process.stdout.write(typeof d.gitHead === 'string' ? d.gitHead : '');")
-            if [ -n "$PUBLISHED_HEAD" ] && [ "$PUBLISHED_HEAD" = "$HEAD_SHA" ]; then
-              LATEST=$(npm view tradeblocks-mcp dist-tags.latest)
-              echo "ready=true" >> "$GITHUB_OUTPUT"
-              if [ "$LATEST" = "$VERSION" ]; then
-                echo "is_latest=true" >> "$GITHUB_OUTPUT"
-              else
-                echo "is_latest=false" >> "$GITHUB_OUTPUT"
-              fi
-              echo "Version $VERSION already published at $HEAD_SHA (latest=$LATEST); ready for downstream release jobs"
-            else
-              echo "ready=false" >> "$GITHUB_OUTPUT"
-              echo "is_latest=false" >> "$GITHUB_OUTPUT"
-              echo "Version $VERSION already published at ${PUBLISHED_HEAD:-unknown} (HEAD is $HEAD_SHA); skipping"
-            fi
+            printf '%s' "$META" | VERSION="$VERSION" node -e '
+              const fs = require("fs");
+              const raw = JSON.parse(fs.readFileSync(0, "utf8"));
+              const version = process.env.VERSION;
+              const headSha = process.env.HEAD_SHA;
+              const entry = Array.isArray(raw)
+                ? (raw.find((item) => item && item.version === version) ??
+                  (raw.length === 1 && !raw[0]?.version ? raw[0] : null))
+                : raw;
+              const publishedHead = entry && typeof entry.gitHead === "string" ? entry.gitHead : "";
+              const latest =
+                entry && entry["dist-tags"] && typeof entry["dist-tags"].latest === "string"
+                  ? entry["dist-tags"].latest
+                  : "";
+              if (publishedHead && publishedHead === headSha) {
+                const isLatest = latest === version;
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, `ready=true\nis_latest=${isLatest}\n`);
+                console.log(
+                  `Version ${version} already published at ${headSha} (latest=${latest || "unknown"}); ready for downstream release jobs`,
+                );
+              } else {
+                fs.appendFileSync(process.env.GITHUB_OUTPUT, "ready=false\nis_latest=false\n");
+                console.log(
+                  `Version ${version} already published at ${publishedHead || "unknown"} (HEAD is ${headSha}); skipping`,
+                );
+              }
+            '
           elif grep -q 'E404' "$ERR_FILE" || printf '%s' "$META" | grep -q '"E404"'; then
             echo "exists=false" >> "$GITHUB_OUTPUT"
             echo "Version $VERSION not found, will publish"
