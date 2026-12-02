@@ -123,34 +123,47 @@ jobs:
         env:
           HEAD_SHA: ${{ needs.build.outputs.sha }}
         run: |
-          VERSION=$(node -p "require('./packages/mcp-server/package.json').version")
-          ERR_FILE=$(mktemp)
-          trap 'rm -f "$ERR_FILE"' EXIT
-          if META=$(npm view "tradeblocks-mcp@${VERSION}" --json 2>"$ERR_FILE"); then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            PUBLISHED_HEAD=$(printf '%s' "$META" | node -e "const fs=require('fs'); const d=JSON.parse(fs.readFileSync(0,'utf8')); process.stdout.write(typeof d.gitHead === 'string' ? d.gitHead : '');")
-            if [ -n "$PUBLISHED_HEAD" ] && [ "$PUBLISHED_HEAD" = "$HEAD_SHA" ]; then
-              LATEST=$(npm view tradeblocks-mcp dist-tags.latest)
-              echo "ready=true" >> "$GITHUB_OUTPUT"
-              if [ "$LATEST" = "$VERSION" ]; then
-                echo "is_latest=true" >> "$GITHUB_OUTPUT"
-              else
-                echo "is_latest=false" >> "$GITHUB_OUTPUT"
-              fi
-              echo "Version $VERSION already published at $HEAD_SHA (latest=$LATEST); ready for downstream release jobs"
-            else
-              echo "ready=false" >> "$GITHUB_OUTPUT"
-              echo "is_latest=false" >> "$GITHUB_OUTPUT"
-              echo "Version $VERSION already published at ${PUBLISHED_HEAD:-unknown} (HEAD is $HEAD_SHA); skipping"
-            fi
-          elif grep -q 'E404' "$ERR_FILE" || printf '%s' "$META" | grep -q '"E404"'; then
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-            echo "Version $VERSION not found, will publish"
-          else
-            cat "$ERR_FILE" >&2
-            echo "::error::Failed to query npm for tradeblocks-mcp@${VERSION}"
-            exit 1
-          fi
+          node -e '
+            const fs = require("fs");
+            const version = require("./packages/mcp-server/package.json").version;
+            const headSha = process.env.HEAD_SHA;
+            const out = process.env.GITHUB_OUTPUT;
+            (async () => {
+              const res = await fetch("https://registry.npmjs.org/tradeblocks-mcp", {
+                headers: { accept: "application/json" },
+              });
+              if (res.status === 404) {
+                fs.appendFileSync(out, "exists=false\n");
+                console.log(`Package not found on npm; will publish ${version}`);
+                return;
+              }
+              if (!res.ok) {
+                console.error(`::error::Failed to query npm registry (HTTP ${res.status})`);
+                process.exit(1);
+              }
+              const pkg = await res.json();
+              const entry = pkg.versions?.[version];
+              if (!entry) {
+                fs.appendFileSync(out, "exists=false\n");
+                console.log(`Version ${version} not found on npm; will publish`);
+                return;
+              }
+              const publishedHead = typeof entry.gitHead === "string" ? entry.gitHead : "";
+              const latest = pkg["dist-tags"]?.latest ?? "";
+              fs.appendFileSync(out, "exists=true\n");
+              if (publishedHead && publishedHead === headSha) {
+                const isLatest = latest === version;
+                fs.appendFileSync(out, `ready=true\nis_latest=${isLatest}\n`);
+                console.log(`Version ${version} already published at ${headSha} (latest=${latest}); ready for downstream release jobs`);
+              } else {
+                fs.appendFileSync(out, "ready=false\nis_latest=false\n");
+                console.log(`Version ${version} already published at ${publishedHead || "unknown"} (HEAD is ${headSha}); skipping`);
+              }
+            })().catch((err) => {
+              console.error(`::error::Failed to query npm registry: ${err.message}`);
+              process.exit(1);
+            });
+          '
 
       - name: Install dependencies
         if: steps.check.outputs.exists == 'false'
