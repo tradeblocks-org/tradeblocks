@@ -32,11 +32,9 @@ export type DbKind = "analytics" | "market" | "backtests";
 
 /**
  * Single source of truth for where a DuckDB file lives under a data root:
- * `<dataRoot>/database/<kind>.duckdb`. Every writer and reader across the fleet
- * (the engine's backtests-db resolver, the console reader, the calibration
- * probe) MUST resolve through this so the `database/` segment can never drift —
- * a missing segment silently splits reads from writes (runs succeed, the console
- * shows an empty history forever).
+ * `<dataRoot>/database/<kind>.duckdb`. Every writer and reader MUST resolve
+ * through this helper so the `database/` segment stays consistent across
+ * callers and reads never silently split from writes.
  */
 export function resolveDbPath(dataRoot: string, kind: DbKind): string {
   return path.join(dataRoot, "database", `${kind}.duckdb`);

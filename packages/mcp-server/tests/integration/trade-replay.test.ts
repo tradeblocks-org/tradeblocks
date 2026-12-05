@@ -614,7 +614,7 @@ describe("replay_trade integration", () => {
   });
 
   // ---------------------------------------------------------------------------
-  // SPX root resolution and missing quotes (enterprise#4502, tradeblocks#585)
+  // SPX root resolution and missing quotes (tradeblocks#585)
   // ---------------------------------------------------------------------------
 
   describe("SPX root resolution and missing quotes", () => {
@@ -711,7 +711,7 @@ describe("replay_trade integration", () => {
     });
 
     test("a December tradelog entry with January legs replays the next year's contracts", async () => {
-      // enterprise#5340: the OO leg hint "Jan 24" carries no year; the entry year
+      // The OO leg hint "Jan 24" carries no year; the entry year
       // would date it 2024-01-24, before the 2024-12-30 entry.
       await conn.run(`
         INSERT INTO trades.trade_data
