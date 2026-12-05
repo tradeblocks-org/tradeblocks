@@ -436,7 +436,7 @@ describe("buildVixJoinClause", () => {
 });
 
 // =============================================================================
-// Session-bounded LAG source (Worf gate rework, #2871 round 2)
+// Session-bounded LAG source
 //
 // market.enriched can contain all-null non-session identity rows (Tier 3
 // timing writes / working-table backfill publish them). LAG() over the
