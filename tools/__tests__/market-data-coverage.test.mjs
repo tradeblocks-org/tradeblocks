@@ -277,18 +277,41 @@ describe("calendar-aware spot session length", () => {
       sessionClose: "13:00",
       minimumLastBar: "12:59",
     });
+    expect(isEarlyCloseSession("2028-07-03", isSession)).toBe(true);
+    expect(knownSpotSessionClose("NOTKNOWN", "2026-07-02", isSession)).toBeNull();
+  });
+
+  it("keeps GLD and TLT unknown by default and resolves them only when TRADEBLOCKS_EXTENDED_SPOT_CLOSES=1", () => {
     for (const etf of ["GLD", "TLT"]) {
-      expect(spotSessionExpectation(etf, "2026-07-02", isSession)).toEqual({
+      expect(spotSessionExpectation(etf, "2026-07-02", isSession, {})).toBeNull();
+      expect(knownSpotSessionClose(etf, "2026-07-02", isSession, {})).toBeNull();
+      expect(
+        spotSessionExpectation(etf, "2026-07-02", isSession, {
+          TRADEBLOCKS_EXTENDED_SPOT_CLOSES: "0",
+        }),
+      ).toBeNull();
+      expect(
+        spotSessionExpectation(etf, "2026-07-02", isSession, {
+          TRADEBLOCKS_EXTENDED_SPOT_CLOSES: "1",
+        }),
+      ).toEqual({
         sessionClose: "16:00",
         minimumLastBar: "15:59",
       });
-      expect(spotSessionExpectation(etf, "2026-11-27", isSession)).toEqual({
+      expect(
+        spotSessionExpectation(etf, "2026-11-27", isSession, {
+          TRADEBLOCKS_EXTENDED_SPOT_CLOSES: "1",
+        }),
+      ).toEqual({
         sessionClose: "13:00",
         minimumLastBar: "12:59",
       });
     }
-    expect(isEarlyCloseSession("2028-07-03", isSession)).toBe(true);
-    expect(knownSpotSessionClose("NOTKNOWN", "2026-07-02", isSession)).toBeNull();
+    expect(
+      knownSpotSessionClose("NOTKNOWN", "2026-07-02", isSession, {
+        TRADEBLOCKS_EXTENDED_SPOT_CLOSES: "1",
+      }),
+    ).toBeNull();
   });
 
   it("does not judge full-closure placeholders as short sessions", async () => {
