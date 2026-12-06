@@ -22,18 +22,28 @@ const SPOT_REGULAR_EXPECTATION = new Map([
   ["SPY", { sessionClose: "16:00", minimumLastBar: "15:59" }],
   ["IWM", { sessionClose: "16:00", minimumLastBar: "15:59" }],
 ]);
+const EXTENDED_SPOT_REGULAR_EXPECTATION = new Map([
+  // Opt-in US equity ETFs (NYSE Arca / Nasdaq core session, 16:00 ET close).
+  ["GLD", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["TLT", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+]);
 const CBOE_INDEX_TICKERS = new Set(["SPX", "VIX", "VIX3M", "VIX9D"]);
+
+function extendedSpotExpectation(ticker, env) {
+  if (env?.TRADEBLOCKS_EXTENDED_SPOT_CLOSES !== "1") return null;
+  return EXTENDED_SPOT_REGULAR_EXPECTATION.get(ticker) ?? null;
+}
 
 export function isEarlyCloseSession(date, isSession) {
   return isSession(date) && earlyCloseDates.has(date);
 }
 
-export function knownSpotSessionClose(ticker, date, isSession) {
-  return spotSessionExpectation(ticker, date, isSession)?.sessionClose ?? null;
+export function knownSpotSessionClose(ticker, date, isSession, env = process.env) {
+  return spotSessionExpectation(ticker, date, isSession, env)?.sessionClose ?? null;
 }
 
-export function spotSessionExpectation(ticker, date, isSession) {
-  const regular = SPOT_REGULAR_EXPECTATION.get(ticker);
+export function spotSessionExpectation(ticker, date, isSession, env = process.env) {
+  const regular = SPOT_REGULAR_EXPECTATION.get(ticker) ?? extendedSpotExpectation(ticker, env);
   if (!regular) return null;
   if (!isEarlyCloseSession(date, isSession)) return regular;
   if (ticker === "SPX") {
