@@ -121,6 +121,12 @@ export function markPrice(bar: Pick<BarRow, "high" | "low" | "bid" | "ask">): nu
 export const SESSION_OPEN_CUTOFF = "09:32";
 
 /**
+ * Highest ask (per share) at which a quote with bid exactly 0 is still usable:
+ * a no-bid quote on a near-worthless contract (see {@link isUsableQuote}).
+ */
+export const NO_BID_MAX_ASK = 0.1;
+
+/**
  * Decide whether a minute quote row may enter a replay path.
  *
  * Drops rows timestamped before {@link SESSION_OPEN_CUTOFF} and rows where
@@ -135,6 +141,15 @@ export const SESSION_OPEN_CUTOFF = "09:32";
  * Callers rely on the forward-fill in `computeStrategyPnlPath` to carry the
  * previous usable mark across the dropped minute.
  *
+ * One exception: a no-bid quote on a near-worthless contract (bid exactly 0,
+ * 0 < ask <= {@link NO_BID_MAX_ASK}) is usable and marks at ask/2. That is the
+ * normal two-sided market of a far out-of-the-money wing (e.g. a 0DTE SPX
+ * long call 100 points out, bid 0 / ask 0.05 all day); its value lies in
+ * [0, ask], so the mark error is at most ask/2 per share. Without it such a
+ * leg has no usable quote for the whole session and the entire trade cannot
+ * be replayed, which drops exactly the calm days from any replay-based study.
+ * The cap keeps the phantom-swing case above (bid 0 / ask 180) unusable.
+ *
  * `timestamp` is "YYYY-MM-DD HH:MM" ET (or bare "HH:MM"); the comparison is
  * lexical on the "HH:MM" part, so any HH:MM[:SS] suffix normalises correctly.
  */
@@ -148,7 +163,8 @@ export function isUsableQuote(q: {
   if (time < SESSION_OPEN_CUTOFF) return false;
   const bidOk = typeof q.bid === "number" && Number.isFinite(q.bid) && q.bid > 0;
   const askOk = typeof q.ask === "number" && Number.isFinite(q.ask) && q.ask > 0;
-  return bidOk && askOk;
+  if (bidOk && askOk) return true;
+  return askOk && q.bid === 0 && (q.ask as number) <= NO_BID_MAX_ASK;
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +225,8 @@ function describeQuoteRows(rows: readonly QuoteRow[] | undefined): string {
   if (!rows || rows.length === 0) return "no quote rows in the local cache";
   return (
     `${rows.length} quote rows, none usable ` +
-    `(bid and ask must both be positive, at or after ${SESSION_OPEN_CUTOFF} ET)`
+    `(bid and ask must both be positive, or bid 0 with ask at most ${NO_BID_MAX_ASK}, ` +
+    `at or after ${SESSION_OPEN_CUTOFF} ET)`
   );
 }
 
