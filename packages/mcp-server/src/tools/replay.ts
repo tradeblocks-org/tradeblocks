@@ -31,6 +31,12 @@ import {
   type GreeksConfig,
 } from "../utils/trade-replay.ts";
 import type { BarRow } from "../utils/market-provider.ts";
+import { getSofrRateByKey } from "@tradeblocks/lib";
+
+/** Risk-free rate (decimal) for option repricing on `date` (YYYY-MM-DD): bundled SOFR. */
+export function replayRiskFreeRate(date: string): number {
+  return getSofrRateByKey(date) / 100;
+}
 
 // ---------------------------------------------------------------------------
 // Zod schema
@@ -450,9 +456,11 @@ export async function handleReplayTrade(
     open_date!,
     close_date!,
   );
+  let underlyingFromDaily = false;
   if (underlyingBars.length === 0) {
     try {
       underlyingBars = await stores.spot.readDailyBars(underlyingTicker, open_date!, close_date!);
+      underlyingFromDaily = true;
     } catch {
       // No fallback available — greeks will be omitted
     }
@@ -480,9 +488,15 @@ export async function handleReplayTrade(
 
   // Build underlying price map for greeks config
   const underlyingPrices = new Map<string, number>();
+  // Option legs are marked from minute quote snapshots taken at the start of the
+  // minute, so the spot that matches them in time is the minute bar's open, not its
+  // (high + low) / 2 (about 30 s later). In fast markets the later spot puts an
+  // in-the-money leg's mid below intrinsic, its IV cannot be solved and the
+  // decomposition books the leg's whole move as residual. Daily bars keep the mark.
   for (const b of underlyingBars) {
     const ts = `${b.date} ${b.time ?? ""}`.trim();
-    underlyingPrices.set(ts, markPrice(b));
+    const openOk = !underlyingFromDaily && b.time != null && Number.isFinite(b.open) && b.open > 0;
+    underlyingPrices.set(ts, openOk ? b.open : markPrice(b));
   }
 
   // Build sorted timestamps for tolerant nearest-timestamp lookup: when a
@@ -533,7 +547,7 @@ export async function handleReplayTrade(
         const expiryDate = `20${yymmdd.slice(0, 2)}-${yymmdd.slice(2, 4)}-${yymmdd.slice(4, 6)}`;
         return { strike, type, expiryDate };
       }),
-      riskFreeRate: 0.045,
+      riskFreeRate: replayRiskFreeRate(open_date!),
       dividendYield,
       ivpByDate,
     };
@@ -642,6 +656,7 @@ export async function handleReplayTrade(
     totalBars: fullPath.length,
     legs: replayLegs,
     greeksWarning,
+    ...(greeksConfig ? { riskFreeRate: greeksConfig.riskFreeRate } : {}),
   };
 }
 

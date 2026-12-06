@@ -480,6 +480,39 @@ export function decomposeGreeks(config: GreeksDecompositionConfig): GreeksDecomp
         }
       }
 
+      // Step into expiration: at T2 = 0 the leg is worth its intrinsic value at S2,
+      // so it is repriced exactly without an IV at the new bar (vega = vanna = 0).
+      if (
+        canFullReval &&
+        lpi &&
+        S1 !== undefined &&
+        S2 !== undefined &&
+        curIv !== null &&
+        curIv !== undefined &&
+        curIv > 0
+      ) {
+        const dte1 = computeDte(cur.timestamp, lpi.expiryDate);
+        const dte2 = computeDte(next.timestamp, lpi.expiryDate);
+        if (dte1 > 0 && dte2 <= 0) {
+          const curModel = cur.legGreeks?.[j]?.model;
+          const intrinsic = (s: number) =>
+            Math.max(0, lpi.type === "C" ? s - lpi.strike : lpi.strike - s);
+          const priceBase = priceOption(lpi.type, S1, lpi.strike, dte1, r, q, curIv, curModel);
+          const priceSpot = priceOption(lpi.type, S2, lpi.strike, dte1, r, q, curIv, curModel);
+          if (priceBase !== null && priceSpot !== null) {
+            const legDeltaPnl = (priceSpot - priceBase) * positionSize;
+            const legThetaPnl = (intrinsic(S1) - priceBase) * positionSize;
+            const legCharmPnl = (intrinsic(S2) - intrinsic(S1)) * positionSize - legDeltaPnl;
+            const legResidual = legActualChange - (intrinsic(S2) - priceBase) * positionSize;
+            stepDelta += legDeltaPnl;
+            stepTheta += legThetaPnl;
+            stepCharm += legCharmPnl;
+            stepResidual += legResidual;
+            continue;
+          }
+        }
+      }
+
       // Fallback: leg P&L goes to residual (no pricing possible)
       stepResidual += legActualChange;
     }
