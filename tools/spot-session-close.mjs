@@ -21,6 +21,8 @@ const SPOT_REGULAR_EXPECTATION = new Map([
   ["QQQ", { sessionClose: "16:00", minimumLastBar: "15:59" }],
   ["SPY", { sessionClose: "16:00", minimumLastBar: "15:59" }],
   ["IWM", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["GLD", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["TLT", { sessionClose: "16:00", minimumLastBar: "15:59" }],
 ]);
 const CBOE_INDEX_TICKERS = new Set(["SPX", "VIX", "VIX3M", "VIX9D"]);
 

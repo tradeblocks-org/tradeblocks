@@ -277,6 +277,16 @@ describe("calendar-aware spot session length", () => {
       sessionClose: "13:00",
       minimumLastBar: "12:59",
     });
+    for (const etf of ["GLD", "TLT"]) {
+      expect(spotSessionExpectation(etf, "2026-07-02", isSession)).toEqual({
+        sessionClose: "16:00",
+        minimumLastBar: "15:59",
+      });
+      expect(spotSessionExpectation(etf, "2026-11-27", isSession)).toEqual({
+        sessionClose: "13:00",
+        minimumLastBar: "12:59",
+      });
+    }
     expect(isEarlyCloseSession("2028-07-03", isSession)).toBe(true);
     expect(knownSpotSessionClose("NOTKNOWN", "2026-07-02", isSession)).toBeNull();
   });
