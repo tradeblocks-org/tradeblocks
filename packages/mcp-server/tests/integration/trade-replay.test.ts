@@ -893,6 +893,18 @@ describe("replay_trade integration", () => {
       );
     });
 
+    test("the greeks spot is the minute bar's open, time-aligned with the quote snapshot", async () => {
+      await seedOptionQuotes("SPY250117C00470000", "SPY", SPY_470C_BARS);
+      await seedOptionQuotes("SPY250117C00475000", "SPY", SPY_475C_BARS);
+      for (const time of ["09:32", "09:33", "09:34"]) {
+        await conn.run(
+          `INSERT INTO market.spot VALUES ('SPY', '2025-01-17', '${time}', 469, 472, 470, 471, NULL, NULL)`,
+        );
+      }
+      const replay = await replaySpySpread();
+      expect(replay.pnlPath[0].underlyingPrice).toBe(469);
+    });
+
     test("a quote-read failure is surfaced, not read as missing data", async () => {
       await seedOptionQuotes("SPY250117C00470000", "SPY", SPY_470C_BARS);
       // Keep a real partition present but unreadable: an absent partition

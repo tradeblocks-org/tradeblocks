@@ -886,3 +886,35 @@ describe("short-tenor decomposition across gap steps", () => {
     expect(result.factors.find((f) => f.factor === "vega")!.totalPnl).toBeLessThan(0); // short front vol up
   });
 });
+
+describe("step into expiration", () => {
+  test("the last step (T2 = 0) is repriced at intrinsic value, not booked as residual", () => {
+    // 0DTE in-the-money put: K 6000, spot 5990 -> 5985 into the 16:00 bar.
+    const config: GreeksDecompositionConfig = {
+      pnlPath: [
+        point("2025-01-15 15:59", 0, {
+          legPrices: [10.05],
+          legGreeks: [{ delta: -0.9, gamma: 0.01, theta: -1, vega: 0.1, iv: 0.1 }],
+        }),
+        point("2025-01-15 16:00", -495, {
+          legPrices: [15.0],
+          legGreeks: [{ delta: null, gamma: null, theta: null, vega: null, iv: null }],
+        }),
+      ],
+      legs: [leg(1)],
+      underlyingPrices: new Map([
+        ["2025-01-15 15:59", 5990],
+        ["2025-01-15 16:00", 5985],
+      ]),
+      legPricingInputs: [{ strike: 6000, type: "P", expiryDate: "2025-01-15" }],
+      riskFreeRate: 0.045,
+      dividendYield: 0.015,
+    };
+    const result = decomposeGreeks(config);
+    const residual = result.factors.find((f) => f.factor === "residual")!;
+    const delta = result.factors.find((f) => f.factor === "delta")!;
+    // Actual move +4.95 * 100; intrinsic move 10 -> 15. Only the tindy time value is left.
+    expect(Math.abs(residual.totalPnl)).toBeLessThan(50);
+    expect(delta.totalPnl).toBeGreaterThan(400);
+  });
+});

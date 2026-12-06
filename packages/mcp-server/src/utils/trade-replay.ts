@@ -78,6 +78,7 @@ export interface ReplayResult {
   totalBars?: number; // Total minute bars before format filtering
   legs: ReplayLeg[]; // The legs that were replayed
   greeksWarning?: string | null; // D-12: warning when >50% of leg-timestamps have null greeks
+  riskFreeRate?: number; // decimal rate the leg IVs were solved with (decomposition must reprice with the same)
 }
 
 // ---------------------------------------------------------------------------
@@ -119,6 +120,9 @@ export function markPrice(bar: Pick<BarRow, "high" | "low" | "bid" | "ask">): nu
  * placeholder widths. They are never used as replay input.
  */
 export const SESSION_OPEN_CUTOFF = "09:32";
+
+/** Per-share margin above the European lower bound at which a below-bound mid is IV-solved. */
+export const IV_BOUND_EPSILON = 0.01;
 
 /**
  * Decide whether a minute quote row may enter a replay path.
@@ -631,8 +635,24 @@ export function computeStrategyPnlPath(
               continue;
             }
 
+            // A mid below the European lower bound (intrinsic against the discounted
+            // spot/strike) has no implied volatility. It happens to in-the-money
+            // legs when spot and quote are a few seconds apart, and without an IV
+            // the decomposition books the leg's whole move as residual. Solve the IV
+            // at the bound plus a cent instead; P&L keeps using the real mid.
+            const tYears = dte / 365.25;
+            const discSpot = underlyingPrice * Math.exp(-greeksConfig.dividendYield * tYears);
+            const discStrike = legCfg.strike * Math.exp(-greeksConfig.riskFreeRate * tYears);
+            const lowerBound = Math.max(
+              0,
+              legCfg.type === "C" ? discSpot - discStrike : discStrike - discSpot,
+            );
+            const priceForIv =
+              legPrices[j] > 0 && lowerBound > 0 && legPrices[j] < lowerBound + IV_BOUND_EPSILON
+                ? lowerBound + IV_BOUND_EPSILON
+                : legPrices[j];
             const g = computeLegGreeks(
-              legPrices[j],
+              priceForIv,
               underlyingPrice,
               legCfg.strike,
               dte,
