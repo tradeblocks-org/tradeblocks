@@ -883,7 +883,9 @@ describe("resolveOODateRange", () => {
 
 describe("below-bound mid", () => {
   test("an in-the-money leg whose mid is below its lower bound still gets an IV", () => {
-    const legs = [{ occTicker: "SPXW250115P06000000", quantity: -1, entryPrice: 2, multiplier: 100 }];
+    const legs = [
+      { occTicker: "SPXW250115P06000000", quantity: -1, entryPrice: 2, multiplier: 100 },
+    ];
     const bar = (time: string, mid: number) => ({
       ticker: "SPXW250115P06000000",
       date: "2025-01-15",
