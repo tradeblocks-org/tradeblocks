@@ -23,9 +23,14 @@ const SPOT_REGULAR_EXPECTATION = new Map([
   ["IWM", { sessionClose: "16:00", minimumLastBar: "15:59" }],
 ]);
 const EXTENDED_SPOT_REGULAR_EXPECTATION = new Map([
-  // Opt-in US equity ETFs (NYSE Arca / Nasdaq core session, 16:00 ET close).
+  // Opt-in US equity ETFs and single stocks (NYSE Arca / Nasdaq core session, 16:00 ET close).
   ["GLD", { sessionClose: "16:00", minimumLastBar: "15:59" }],
   ["TLT", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["AAPL", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["MSFT", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["NVDA", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["TSLA", { sessionClose: "16:00", minimumLastBar: "15:59" }],
+  ["AMZN", { sessionClose: "16:00", minimumLastBar: "15:59" }],
 ]);
 const CBOE_INDEX_TICKERS = new Set(["SPX", "VIX", "VIX3M", "VIX9D"]);
 

@@ -281,17 +281,17 @@ describe("calendar-aware spot session length", () => {
     expect(knownSpotSessionClose("NOTKNOWN", "2026-07-02", isSession)).toBeNull();
   });
 
-  it("keeps GLD and TLT unknown by default and resolves them only when TRADEBLOCKS_EXTENDED_SPOT_CLOSES=1", () => {
-    for (const etf of ["GLD", "TLT"]) {
-      expect(spotSessionExpectation(etf, "2026-07-02", isSession, {})).toBeNull();
-      expect(knownSpotSessionClose(etf, "2026-07-02", isSession, {})).toBeNull();
+  it("keeps extended ETFs and single stocks unknown by default and resolves them only when TRADEBLOCKS_EXTENDED_SPOT_CLOSES=1", () => {
+    for (const ticker of ["GLD", "TLT", "AAPL", "MSFT", "NVDA", "TSLA", "AMZN"]) {
+      expect(spotSessionExpectation(ticker, "2026-07-02", isSession, {})).toBeNull();
+      expect(knownSpotSessionClose(ticker, "2026-07-02", isSession, {})).toBeNull();
       expect(
-        spotSessionExpectation(etf, "2026-07-02", isSession, {
+        spotSessionExpectation(ticker, "2026-07-02", isSession, {
           TRADEBLOCKS_EXTENDED_SPOT_CLOSES: "0",
         }),
       ).toBeNull();
       expect(
-        spotSessionExpectation(etf, "2026-07-02", isSession, {
+        spotSessionExpectation(ticker, "2026-07-02", isSession, {
           TRADEBLOCKS_EXTENDED_SPOT_CLOSES: "1",
         }),
       ).toEqual({
@@ -299,7 +299,7 @@ describe("calendar-aware spot session length", () => {
         minimumLastBar: "15:59",
       });
       expect(
-        spotSessionExpectation(etf, "2026-11-27", isSession, {
+        spotSessionExpectation(ticker, "2026-11-27", isSession, {
           TRADEBLOCKS_EXTENDED_SPOT_CLOSES: "1",
         }),
       ).toEqual({
