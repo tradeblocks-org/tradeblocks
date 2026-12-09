@@ -1,0 +1,56 @@
+name: Feature request
+description: Propose a new MCP tool, calculation, parameter, or web UI improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for proposing an improvement! See [CONTRIBUTING.md](https://github.com/tradeblocks-org/tradeblocks/blob/master/CONTRIBUTING.md) for agent-ready filing and PR instructions.
+
+        **Privacy:** Never include account numbers, credentials, API keys, or personal broker exports. After opening the issue, drop the link in the TradeBlocks Discord.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow gap
+      description: What are you trying to analyze or automate today, and what is missing or hard to do?
+      placeholder: "When comparing live XSP trades in reportinglog.csv against an SPX backtest in tradelog.csv, dollar P/L and slippage are compared 1:1 instead of scaling by 10x."
+    validations:
+      required: true
+
+  - type: input
+    id: surface
+    attributes:
+      label: Affected surface (MCP tool, library, or web UI)
+      description: Existing MCP tool(s), `@tradeblocks/lib` export, or web route affected — or note if this proposes a new tool/view.
+      placeholder: "compare_backtest_to_actual / reportinglog.csv import"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the inputs, output fields, calculation definition, or UI behavior you want.
+      placeholder: "Add an optional per-strategy or per-block notional multiplier (default 1) applied when comparing reportinglog.csv against tradelog.csv."
+    validations:
+      required: true
+
+  - type: textarea
+    id: example
+    attributes:
+      label: Concrete example (anonymized)
+      description: Show a small synthetic input and expected output so the behavior is unambiguous.
+      placeholder: "With multiplier = 10, a live XSP trade of +$45 compares against a backtest SPX trade of +$450 as 0 slippage instead of -$405."
+    validations:
+      required: false
+
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Backwards compatibility and defaults
+      description: How should existing callers and CSV-only (no API key) workflows behave when this option is omitted?
+      placeholder: "Optional setting defaulting to 1; existing blocks and tool outputs stay unchanged."
+    validations:
+      required: false

@@ -30,8 +30,8 @@ strategies and make better decisions.
 
 ## Start Here
 
-- `docs/development.md` — setup, commands, testing, repository structure, UI conventions, and
-  contribution requirements.
+- `CONTRIBUTING.md` — agent-ready bug reports, feature requests, PR workflow, and redaction rules.
+- `docs/development.md` — setup, commands, testing, repository structure, and UI conventions.
 - `docs/architecture.md` — data flow, storage boundaries, calculation invariants, date handling,
   and the Trading Calendar model.
 - `docs/mcp-tools.md` — MCP tool catalog, design principles, development workflow, and verification.
@@ -63,6 +63,15 @@ MCP server.
 
 Follow existing code patterns, keep changes scoped, and verify behavior in addition to running the
 automated checks.
+
+## For AI agents: contributing
+
+Read `CONTRIBUTING.md` before filing feedback or opening a pull request. Open an issue with the bug
+form (`.github/ISSUE_TEMPLATE/bug.yml`) — including version, tool/page, data shape, minimal
+synthetic repro, and expected vs. actual numbers, with no account numbers, credentials, or personal
+broker exports — then post the issue link in Discord. For code changes, branch from `master`, add
+tests, run `npm run verify` and `npm test` (plus MCP tests when changing `packages/mcp-server`), and
+fill out `.github/pull_request_template.md`.
 
 ## Code Review Rules
 
