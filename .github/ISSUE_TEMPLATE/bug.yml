@@ -1,0 +1,83 @@
+name: Bug report
+description: Report a bug in TradeBlocks (MCP server, library, or web app)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For agent-ready instructions (including `gh` CLI commands and PR steps), see [CONTRIBUTING.md](https://github.com/tradeblocks-org/tradeblocks/blob/master/CONTRIBUTING.md).
+
+        **Privacy:** Never paste account numbers, API keys, credentials, or raw personal broker exports. Describe the data shape and use a small synthetic CSV instead. After opening the issue, drop the link in the TradeBlocks Discord.
+
+  - type: input
+    id: version
+    attributes:
+      label: TradeBlocks version
+      description: npm version (e.g., `tradeblocks-mcp 4.7.1`), `tradeblocks.io`, or git commit SHA. Include Node version and MCP client/transport (`stdio` or `--http`) if applicable.
+      placeholder: "tradeblocks-mcp 4.7.1 (Claude Code, stdio, Node 24, macOS)"
+    validations:
+      required: true
+
+  - type: input
+    id: component
+    attributes:
+      label: MCP tool or web page
+      description: Exact MCP tool name (e.g., `analyze_edge_decay`, `import_csv`, `filter_curve`, `get_statistics`) or web dashboard route (e.g., `/performance-blocks`).
+      placeholder: "analyze_edge_decay"
+    validations:
+      required: true
+
+  - type: textarea
+    id: data_shape
+    attributes:
+      label: Data shape (no personal account data)
+      description: Describe the block structure without account info or personal exports (files present, column headers, row count, date range, `plBasis`, `TRADEBLOCKS_PARQUET`, market-data provider if any).
+      placeholder: "tradelog.csv (180 rows, 2025-01-02 to 2025-12-31, plBasis=net_includes_fees), no dailylog.csv, default storage, no market-data provider"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Exact MCP tool call arguments (JSON) or web UI steps, plus a small synthetic CSV (2-10 rows) if the issue depends on specific rows.
+      placeholder: |
+        1. Import a 9-week synthetic tradelog.csv (20 trades, weekly P/L slope -3.70, R^2 0.54).
+        2. Call `analyze_edge_decay({ blockId: "repro-block" })`.
+        3. Inspect `trend.pValue` in the response.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual numbers / behavior
+      description: Concrete expected values (with formula or manual calculation) vs. actual output or exact error text.
+      placeholder: |
+        Expected: p-value ≈ 0.024 (Student's t distribution with n - 2 = 7 degrees of freedom)
+        Actual: p-value = 0.0042 (normal approximation)
+    validations:
+      required: true
+
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Worked example of a high-signal bug report</summary>
+
+        - **TradeBlocks version:** `tradeblocks-mcp 4.7.1` (Claude Code, stdio, Node 24, Linux)
+        - **MCP tool or web page:** `analyze_edge_decay`
+        - **Data shape:** `tradelog.csv` only, 20 synthetic trades across 9 weekly periods (`2025-01-06` to `2025-03-07`), `plBasis: "net_includes_fees"`, no market data.
+        - **Minimal reproduction:** Import the 20-row synthetic CSV as block `repro-small-n` and run `analyze_edge_decay({ blockId: "repro-small-n" })`.
+        - **Expected vs. actual:** With `n = 9` weekly periods, slope `-3.70`, `R^2 = 0.54`, expected two-sided Student's t p-value (`df = 7`) is `~0.024`; actual returned p-value is `0.0042` because the helper uses a normal CDF approximation.
+
+        </details>
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I confirm this report contains no account numbers, credentials, API keys, or personal broker exports.
+          required: true
