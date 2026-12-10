@@ -747,6 +747,16 @@ OOS end exceeds that date is not evaluated; when this occurs, the tools return
 The existing `stats.skippedPeriods` or `dataQuality.skippedPeriods` includes
 these truncated windows as well as any windows skipped for insufficient trades.
 
+Trend slope p-values reported by `analyze_period_metrics`,
+`analyze_walk_forward_degradation`, `analyze_live_alignment`,
+`analyze_edge_decay`, and `analyze_slippage_trends` use the two-tailed
+Student's t-distribution with `n - 2` degrees of freedom (returning `1` when
+`n = 2` or residual variance is zero). Each trend result also carries a boolean
+`thin` flag that is `true` when fewer than 8 periods are present or when
+dropping the single most influential observation (highest Cook's distance,
+preserving original period indices) flips the slope sign or significance at
+`alpha = 0.05`; tool summaries append `thin` when set.
+
 ## Portfolio Health
 
 | Tool                      | Description                                                                                                                                       |
@@ -755,8 +765,8 @@ these truncated windows as well as any windows skipped for insufficient trades.
 | `drawdown_attribution`    | Per-strategy P/L attribution for the largest dollar drawdown on closed-trade equity (reported trade P/L, close-date order; not the daily NLV log) |
 | `strategy_similarity`     | Find similar strategies based on return patterns                                                                                                  |
 | `analyze_discrepancies`   | Analyze discrepancies between backtest and live results                                                                                           |
-| `analyze_slippage_trends` | Track execution slippage over time                                                                                                                |
-| `analyze_live_alignment`  | Compare live execution against backtest expectations                                                                                              |
+| `analyze_slippage_trends` | Track execution slippage over time (Student's t p-values, `df = n - 2`, with `thin` flag)                                                         |
+| `analyze_live_alignment`  | Compare live execution against backtest expectations (Student's t trend p-values, `df = n - 2`, with `thin` flag)                                 |
 | `get_reporting_log_stats` | Statistics on reported/live trade logs                                                                                                            |
 
 `drawdown_attribution` optionally accepts `episodeCount` (integer 1..20) to add

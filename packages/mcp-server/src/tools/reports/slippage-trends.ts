@@ -12,8 +12,8 @@ import {
   resolveEffectiveNotionalMultiplier,
 } from "../../utils/block-loader.ts";
 import { createToolOutput, formatCurrency } from "../../utils/output-formatter.ts";
-import type { ReportingTrade } from "@tradeblocks/lib";
-import { pearsonCorrelation, kendallTau, normalCDF } from "@tradeblocks/lib";
+import type { ReportingTrade, TrendResult } from "@tradeblocks/lib";
+import { pearsonCorrelation, kendallTau, linearRegression } from "@tradeblocks/lib";
 import {
   applyStrategyFilter,
   applyAccountFilter,
@@ -34,7 +34,7 @@ export function registerSlippageTrendsTool(server: McpServer, baseDir: string): 
     "analyze_slippage_trends",
     {
       description:
-        "Analyze slippage trends over time with statistical significance testing. Detects improvement/degradation patterns using linear regression on time-aggregated slippage data. Provides slope, R-squared, and p-value. Requires both tradelog.csv (backtest) and reportinglog.csv (actual). Limitation: Trade matching uses minute precision; if multiple trades share the same date+strategy+minute, matching is order-dependent.",
+        "Analyze slippage trends over time with statistical significance testing. Detects improvement/degradation patterns using linear regression on time-aggregated slippage data. Provides slope, R-squared, two-tailed Student's t p-value (df = n - 2), and a thin flag (n < 8 periods or leave-one-out sign/significance flip). Requires both tradelog.csv (backtest) and reportinglog.csv (actual). Limitation: Trade matching uses minute precision; if multiple trades share the same date+strategy+minute, matching is order-dependent.",
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
         strategy: z.string().optional().describe("Filter to specific strategy name"),
@@ -216,57 +216,18 @@ export function registerSlippageTrendsTool(server: McpServer, baseDir: string): 
             return periods;
           };
 
-          // Trend result interface
-          interface TrendResult {
-            slope: number;
-            intercept: number;
-            rSquared: number;
-            pValue: number;
-            stderr: number;
-          }
-
-          // Linear regression with statistics
-          const linearRegression = (y: number[]): TrendResult | null => {
-            const n = y.length;
-            if (n < 2) return null;
-
-            // X values are period indices (0, 1, 2, ...)
-            const x = y.map((_, i) => i);
-
-            // Calculate means
-            const meanX = x.reduce((a, b) => a + b, 0) / n;
-            const meanY = y.reduce((a, b) => a + b, 0) / n;
-
-            // OLS: slope = sum((xi-meanX)(yi-meanY)) / sum((xi-meanX)^2)
-            let sumXY = 0;
-            let sumX2 = 0;
-            for (let i = 0; i < n; i++) {
-              sumXY += (x[i] - meanX) * (y[i] - meanY);
-              sumX2 += (x[i] - meanX) ** 2;
-            }
-            const slope = sumX2 > 0 ? sumXY / sumX2 : 0;
-            const intercept = meanY - slope * meanX;
-
-            // R-squared = 1 - SSres/SStot
-            const predicted = x.map((xi) => slope * xi + intercept);
-            const ssRes = y.reduce((sum, yi, i) => sum + (yi - predicted[i]) ** 2, 0);
-            const ssTot = y.reduce((sum, yi) => sum + (yi - meanY) ** 2, 0);
-            const rSquared = ssTot > 0 ? 1 - ssRes / ssTot : 0;
-
-            // Standard error and t-statistic for p-value
-            const mse = n > 2 ? ssRes / (n - 2) : 0;
-            const stderr = sumX2 > 0 ? Math.sqrt(mse / sumX2) : 0;
-            const tStat = stderr > 0 ? slope / stderr : 0;
-
-            // Two-tailed p-value using normal approximation
-            const pValue = 2 * (1 - normalCDF(Math.abs(tStat)));
-
+          // Compute trend via shared @tradeblocks/lib linearRegression (Student's t, df = n - 2)
+          const computeRoundedTrend = (y: number[]): TrendResult | null => {
+            const raw = linearRegression(y);
+            if (!raw) return null;
             return {
-              slope: Math.round(slope * 10000) / 10000,
-              intercept: Math.round(intercept * 100) / 100,
-              rSquared: Math.round(rSquared * 10000) / 10000,
-              pValue: Math.round(pValue * 10000) / 10000,
-              stderr: Math.round(stderr * 10000) / 10000,
+              slope: Math.round(raw.slope * 10000) / 10000,
+              intercept: Math.round(raw.intercept * 100) / 100,
+              rSquared: Math.round(raw.rSquared * 10000) / 10000,
+              pValue: Math.round(raw.pValue * 10000) / 10000,
+              stderr: Math.round(raw.stderr * 10000) / 10000,
+              sampleSize: raw.sampleSize,
+              thin: raw.thin,
             };
           };
 
@@ -292,7 +253,7 @@ export function registerSlippageTrendsTool(server: McpServer, baseDir: string): 
           // Calculate block-level trend (only if enough samples)
           const periodAvgSlippages = periodSlippages.map((p) => p.avgSlippage);
           const blockTrend =
-            matchedTrades.length >= minSamples ? linearRegression(periodAvgSlippages) : null;
+            matchedTrades.length >= minSamples ? computeRoundedTrend(periodAvgSlippages) : null;
 
           // Per-strategy breakdown
           const byStrategy = new Map<string, MatchedTradeData[]>();
@@ -325,7 +286,7 @@ export function registerSlippageTrendsTool(server: McpServer, baseDir: string): 
             const strategyPeriods = aggregateByPeriod(trades);
             const strategyTrend =
               strategyPeriods.length >= 2
-                ? linearRegression(strategyPeriods.map((p) => p.avgSlippage))
+                ? computeRoundedTrend(strategyPeriods.map((p) => p.avgSlippage))
                 : null;
 
             perStrategy.push({
@@ -385,7 +346,7 @@ export function registerSlippageTrendsTool(server: McpServer, baseDir: string): 
 
           if (blockTrend) {
             summaryParts.push(
-              `Trend: slope=${blockTrend.slope} (p=${blockTrend.pValue.toFixed(3)})`,
+              `Trend: slope=${blockTrend.slope} (p=${blockTrend.pValue.toFixed(3)}${blockTrend.thin ? ", thin" : ""})`,
             );
           }
 
