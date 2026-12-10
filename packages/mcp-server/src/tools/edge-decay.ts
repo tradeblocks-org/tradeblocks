@@ -36,7 +36,7 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
     "analyze_period_metrics",
     {
       description:
-        "Segment a block's trades by year, quarter, and month with per-period statistics, trend detection via linear regression, and worst consecutive losing month identification. Foundation for edge decay analysis.",
+        "Segment a block's trades by year, quarter, and month with per-period statistics, trend detection via linear regression (Student's t p-values with df = n - 2 and thin-trend flag), and worst consecutive losing month identification. Foundation for edge decay analysis.",
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
         strategy: z.string().optional().describe("Filter by strategy name (case-insensitive)"),
@@ -69,10 +69,10 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
         // Build summary
         const yearCount = result.yearly.length;
         const quarterCount = result.quarterly.length;
-        const winRateSlope =
-          result.trends.yearly.winRate?.slope !== undefined
-            ? result.trends.yearly.winRate.slope.toFixed(4)
-            : "N/A";
+        const yearlyWinRateTrend = result.trends.yearly.winRate;
+        const winRateSlope = yearlyWinRateTrend
+          ? `${yearlyWinRateTrend.slope.toFixed(4)} (p=${yearlyWinRateTrend.pValue.toFixed(3)}${yearlyWinRateTrend.thin ? ", thin" : ""})`
+          : "N/A";
         const worstStretch = result.worstConsecutiveLosingMonths.allTime;
         const worstDesc = worstStretch
           ? `${worstStretch.months} months (${worstStretch.startMonth} to ${worstStretch.endMonth})`
@@ -357,7 +357,7 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
     "analyze_walk_forward_degradation",
     {
       description:
-        "Run progressive walk-forward analysis to track whether out-of-sample performance is degrading relative to in-sample. Slides IS/OOS windows across trade history, computes efficiency ratios (OOS metric / IS metric) for Sharpe, win rate, and profit factor, detects trends via linear regression, and compares recent vs historical OOS efficiency.",
+        "Run progressive walk-forward analysis to track whether out-of-sample performance is degrading relative to in-sample. Slides IS/OOS windows across trade history, computes efficiency ratios (OOS metric / IS metric) for Sharpe, win rate, and profit factor, detects trends via linear regression (Student's t p-values with df = n - 2 and thin-trend flag), and compares recent vs historical OOS efficiency.",
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
         strategy: z.string().optional().describe("Filter by strategy name (case-insensitive)"),
@@ -434,11 +434,16 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
           const rvh = result.recentVsHistorical;
           const fmtVal = (v: number | null) => (v !== null ? v.toFixed(2) : "N/A");
 
+          const sharpeTrend = result.efficiencyTrends.sharpe;
+          const sharpeTrendDesc = sharpeTrend
+            ? `${sharpeTrend.slope.toFixed(4)} (p=${sharpeTrend.pValue.toFixed(3)}${sharpeTrend.thin ? ", thin" : ""})`
+            : "N/A";
+
           const summary = [
             `WF degradation for ${blockId}${strategy ? ` (${strategy})` : ""}: ${dq.totalTrades} trades, ${dq.totalPeriods} periods (${dq.sufficientPeriods} sufficient)`,
             `Config: IS=${result.config.inSampleDays}d, OOS=${result.config.outOfSampleDays}d, step=${result.config.stepSizeDays}d`,
             `Recent vs historical efficiency (Sharpe): ${fmtVal(rvh.recentAvgEfficiency.sharpe)} vs ${fmtVal(rvh.historicalAvgEfficiency.sharpe)} (delta: ${fmtVal(rvh.delta.sharpe)})`,
-            `Trends sufficient: ${dq.sufficientForTrends ? "yes" : "no"}, Efficiency trend slope (Sharpe): ${result.efficiencyTrends.sharpe?.slope !== undefined ? result.efficiencyTrends.sharpe.slope.toFixed(4) : "N/A"}`,
+            `Trends sufficient: ${dq.sufficientForTrends ? "yes" : "no"}, Efficiency trend slope (Sharpe): ${sharpeTrendDesc}`,
           ].join("\n");
 
           const structuredData = {
@@ -473,7 +478,7 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
     "analyze_live_alignment",
     {
       description:
-        "Compare backtest trades against actual (reporting log) trades to assess live execution alignment. Computes direction agreement rate (% of days where both agree on win/loss), per-strategy execution efficiency (actual P/L as ratio of backtest P/L), and alignment trend over time via monthly regression. Returns graceful skip when no reporting log exists.",
+        "Compare backtest trades against actual (reporting log) trades to assess live execution alignment. Computes direction agreement rate (% of days where both agree on win/loss), per-strategy execution efficiency (actual P/L as ratio of backtest P/L), and alignment trend over time via monthly regression (Student's t p-values with df = n - 2 and thin-trend flag). Returns graceful skip when no reporting log exists.",
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
         strategy: z.string().optional().describe("Filter by strategy name (case-insensitive)"),
@@ -562,11 +567,16 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
           const fmtPct = (v: number) => (v * 100).toFixed(1) + "%";
           const fmtVal = (v: number | null) => (v !== null ? v.toFixed(2) : "N/A");
 
+          const dirTrend = result.alignmentTrend.directionTrend;
+          const dirTrendDesc = dirTrend
+            ? `${dirTrend.slope.toFixed(4)} (p=${dirTrend.pValue.toFixed(3)}${dirTrend.thin ? ", thin" : ""})`
+            : "N/A";
+
           const summary = [
             `Live alignment for ${blockId}${strategy ? ` (${strategy})` : ""}: ${dq.backtestTradeCount} backtest, ${dq.actualTradeCount} actual, ${dq.matchedTradeCount} matched (${fmtPct(dq.matchRate)})`,
             `Direction agreement: ${fmtPct(da.overallRate)} (${da.agreementDays}/${da.totalDays} days)`,
             `Execution efficiency: ${fmtVal(ee.overallEfficiency)}`,
-            `Trend sufficient: ${result.alignmentTrend.sufficientForTrends ? "yes" : "no"}, Direction trend slope: ${result.alignmentTrend.directionTrend?.slope !== undefined ? result.alignmentTrend.directionTrend.slope.toFixed(4) : "N/A"}`,
+            `Trend sufficient: ${result.alignmentTrend.sufficientForTrends ? "yes" : "no"}, Direction trend slope: ${dirTrendDesc}`,
           ].join("\n");
 
           const structuredData = {
@@ -603,7 +613,8 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
       description:
         "Run comprehensive edge decay analysis combining all 5 signal categories: " +
         "period metrics, rolling metrics, Monte Carlo regime comparison, walk-forward degradation, " +
-        "and live alignment. Returns structured factual data (no verdicts, no grades) for LLM interpretation. " +
+        "and live alignment. Returns structured factual data (no verdicts, no grades) for LLM interpretation; " +
+        "OLS trend p-values use Student's t (df = n - 2) with a thin flag on sparse or single-point-driven trends. " +
         "Use standalone tools (analyze_period_metrics, analyze_rolling_metrics, analyze_regime_comparison, " +
         "analyze_walk_forward_degradation, analyze_live_alignment) for detailed drill-down or custom parameters.",
       inputSchema: z.object({
@@ -689,6 +700,33 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
             lines.push(
               `Live alignment: ${fmtPct(s.liveDirectionAgreement)} direction agreement, ${fmtRatio(s.liveExecutionEfficiency)} efficiency`,
             );
+          }
+
+          const thinTrends: string[] = [];
+          if (result.signals.periodMetrics.detail) {
+            for (const [scope, group] of Object.entries(
+              result.signals.periodMetrics.detail.trends,
+            )) {
+              for (const [metric, trend] of Object.entries(group)) {
+                if (trend?.thin) thinTrends.push(`period.${scope}.${metric}`);
+              }
+            }
+          }
+          if (result.signals.walkForward.detail) {
+            for (const [metric, trend] of Object.entries(
+              result.signals.walkForward.detail.efficiencyTrends,
+            )) {
+              if (trend?.thin) thinTrends.push(`wf.${metric}`);
+            }
+          }
+          if (result.signals.liveAlignment.detail) {
+            const { directionTrend, efficiencyTrend } =
+              result.signals.liveAlignment.detail.alignmentTrend;
+            if (directionTrend?.thin) thinTrends.push("live.direction");
+            if (efficiencyTrend?.thin) thinTrends.push("live.efficiency");
+          }
+          if (thinTrends.length > 0) {
+            lines.push(`Thin trends (${thinTrends.length}): ${thinTrends.join(", ")}`);
           }
 
           const summaryText = lines.join("\n");
