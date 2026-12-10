@@ -9,7 +9,12 @@
 
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { loadBlock, loadReportingLog } from "../../utils/block-loader.ts";
+import {
+  loadBlock,
+  loadReportingLog,
+  resolveEffectiveNotionalMultiplier,
+} from "../../utils/block-loader.ts";
+import { applyNotionalMultiplier } from "../reports/slippage-helpers.ts";
 import { createToolOutput, formatPercent, formatRatio } from "../../utils/output-formatter.ts";
 import {
   PortfolioStatsCalculator,
@@ -642,7 +647,9 @@ async function buildScalingSection(
   let reportingTrades: Array<{ strategy: string; pl: number; numContracts: number }> = [];
   try {
     const reporting = await loadReportingLog(baseDir, blockId);
-    reportingTrades = reporting.map((t) => ({
+    const effectiveMultiplier = await resolveEffectiveNotionalMultiplier(baseDir, blockId);
+    const scaledReporting = applyNotionalMultiplier(reporting, effectiveMultiplier);
+    reportingTrades = scaledReporting.map((t) => ({
       strategy: t.strategy,
       pl: t.pl,
       numContracts: t.numContracts,

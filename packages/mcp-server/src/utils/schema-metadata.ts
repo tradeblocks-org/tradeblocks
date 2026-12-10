@@ -173,6 +173,11 @@ export const SCHEMA_DESCRIPTIONS: SchemaMetadata = {
             description: "Strategy name (e.g., 'IronCondor', 'PutSpread')",
             hypothesis: true,
           },
+          account: {
+            description:
+              "Broker or account identifier from the reportinglog.csv Account column (NULL when absent)",
+            hypothesis: true,
+          },
           legs: {
             description:
               "Option legs description with strikes (e.g., 'SPY 450P/445P') - compare with trade_data.legs to identify strike differences",

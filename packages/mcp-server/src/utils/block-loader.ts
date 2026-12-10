@@ -16,14 +16,17 @@ import {
   type Trade,
   type DailyLogEntry,
   type ReportingTrade,
+  type NotionalMultiplierConfig,
   REPORTING_TRADE_COLUMN_ALIASES,
   isTatFormat,
   convertTatRowToReportingTrade,
   formatDateKey,
+  validateNotionalMultiplierConfig,
 } from "@tradeblocks/lib";
 import { getConnection } from "../db/connection.ts";
 import { isParquetMode } from "../db/parquet-writer.ts";
 import { getSyncMetadataJson } from "../db/json-adapters.ts";
+import { readJsonFile, writeJsonFile } from "../db/json-store.ts";
 import { getBlocksDir } from "../sync/index.ts";
 
 // Re-export CSV discovery types and functions from shared module
@@ -732,9 +735,11 @@ export function convertToReportingTrade(raw: Record<string, string>): ReportingT
       : undefined;
 
     const strategy = (normalized["Strategy"] || "").trim() || "Unknown";
+    const account = normalized["Account"]?.trim() || undefined;
 
     return {
       strategy,
+      ...(account ? { account } : {}),
       dateOpened,
       timeOpened: normalized["Time Opened"] || undefined,
       openingPrice: parseNumber(normalized["Opening Price"]),
@@ -799,6 +804,67 @@ export async function loadReportingLog(
   return trades;
 }
 
+const BLOCK_SETTINGS_FILENAME = "block-settings.json";
+
+/**
+ * Optional per-block settings persisted in `{blocksDir}/{blockId}/block-settings.json`.
+ */
+export interface BlockSettings {
+  /** Per-block scalar or per-strategy map applied to live reporting values before comparison (default: 1). */
+  notionalMultiplier?: NotionalMultiplierConfig;
+}
+
+/**
+ * Load optional per-block settings from `block-settings.json`.
+ * Returns null if the settings file does not exist.
+ */
+export async function loadBlockSettings(
+  baseDir: string,
+  blockId: string,
+): Promise<BlockSettings | null> {
+  const blocksDir = resolveBlocksBaseDir(baseDir);
+  const settingsPath = path.join(blocksDir, blockId, BLOCK_SETTINGS_FILENAME);
+  const raw = await readJsonFile<BlockSettings>(settingsPath);
+  if (!raw) return null;
+  if (raw.notionalMultiplier !== undefined) {
+    validateNotionalMultiplierConfig(raw.notionalMultiplier);
+  }
+  return raw;
+}
+
+/**
+ * Save optional per-block settings to `block-settings.json`.
+ */
+export async function saveBlockSettings(
+  baseDir: string,
+  blockId: string,
+  settings: BlockSettings,
+): Promise<void> {
+  if (settings.notionalMultiplier !== undefined) {
+    validateNotionalMultiplierConfig(settings.notionalMultiplier);
+  }
+  const blocksDir = resolveBlocksBaseDir(baseDir);
+  const settingsPath = path.join(blocksDir, blockId, BLOCK_SETTINGS_FILENAME);
+  await writeJsonFile(settingsPath, settings);
+}
+
+/**
+ * Resolve the effective notional multiplier for a comparison tool call.
+ * Explicit per-call override takes precedence over saved block settings; defaults to undefined (1).
+ */
+export async function resolveEffectiveNotionalMultiplier(
+  baseDir: string,
+  blockId: string,
+  override?: NotionalMultiplierConfig,
+): Promise<NotionalMultiplierConfig | undefined> {
+  if (override !== undefined) {
+    validateNotionalMultiplierConfig(override);
+    return override;
+  }
+  const settings = await loadBlockSettings(baseDir, blockId);
+  return settings?.notionalMultiplier;
+}
+
 /**
  * Import CSV result
  */
@@ -813,9 +879,13 @@ export interface ImportCsvResult {
     end: string | null;
   };
   strategies: string[];
+  /** Distinct non-empty accounts found in an imported reporting log. */
+  accounts?: string[];
   blockPath: string;
   /** Declared P/L basis persisted for imported trade logs. */
   plBasis?: Trade["plBasis"];
+  /** Optional notional multiplier persisted in block-settings.json. */
+  notionalMultiplier?: NotionalMultiplierConfig;
   /** Optional daily log imported alongside a trade log. */
   dailyLog?: {
     recordCount: number;
@@ -840,6 +910,8 @@ export interface ImportCsvOptions {
    * Generic gross-before-fee files must declare gross_before_fees.
    */
   plBasis?: Trade["plBasis"];
+  /** Optional per-block or per-strategy notional multiplier persisted for live-vs-backtest comparisons. */
+  notionalMultiplier?: NotionalMultiplierConfig;
 }
 
 function serializeCsv(records: Record<string, string>[]): string {
@@ -1021,10 +1093,14 @@ export async function importCsv(
   baseDir: string,
   options: ImportCsvOptions,
 ): Promise<ImportCsvResult> {
-  const { csvPath, blockName } = options;
+  const { csvPath, blockName, notionalMultiplier } = options;
   const plBasis = options.plBasis ?? PlBasis.NetIncludesFees;
   let { csvType = "tradelog" } = options;
   const blocksDir = resolveBlocksBaseDir(baseDir);
+
+  if (notionalMultiplier !== undefined) {
+    validateNotionalMultiplierConfig(notionalMultiplier);
+  }
 
   // Validate source file exists
   try {
@@ -1105,6 +1181,7 @@ export async function importCsv(
     end: null,
   };
   let strategies: string[] = [];
+  let accounts: string[] = [];
   let recordCount = 0;
 
   if (csvType === "tradelog") {
@@ -1144,6 +1221,9 @@ export async function importCsv(
     if (trades.length > 0) {
       dateRange = calendarDateRange(trades.map((t) => t.dateOpened));
       strategies = Array.from(new Set(trades.map((t) => t.strategy))).sort();
+      accounts = Array.from(
+        new Set(trades.map((t) => t.account).filter((a): a is string => Boolean(a))),
+      ).sort();
     }
   }
 
@@ -1186,6 +1266,11 @@ export async function importCsv(
     if (options.dailyLogPath) {
       await fs.copyFile(options.dailyLogPath, path.join(blockPath, "dailylog.csv"));
     }
+    if (notionalMultiplier !== undefined) {
+      await writeJsonFile(path.join(blockPath, BLOCK_SETTINGS_FILENAME), {
+        notionalMultiplier,
+      });
+    }
   } catch (error) {
     await fs.rm(blockPath, { recursive: true, force: true });
     throw error;
@@ -1198,8 +1283,10 @@ export async function importCsv(
     recordCount,
     dateRange,
     strategies,
+    ...(accounts.length > 0 ? { accounts } : {}),
     blockPath,
     ...(csvType === "tradelog" ? { plBasis } : {}),
+    ...(notionalMultiplier !== undefined ? { notionalMultiplier } : {}),
     ...(dailyLog ? { dailyLog } : {}),
   };
 }

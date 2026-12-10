@@ -6,11 +6,21 @@
 
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { loadBlock, loadReportingLog } from "../../utils/block-loader.ts";
+import {
+  loadBlock,
+  loadReportingLog,
+  resolveEffectiveNotionalMultiplier,
+} from "../../utils/block-loader.ts";
 import { createToolOutput } from "../../utils/output-formatter.ts";
 import type { ReportingTrade } from "@tradeblocks/lib";
 import { pearsonCorrelation, kendallTau, getRanks } from "@tradeblocks/lib";
-import { formatDateKey, applyDateRangeFilter } from "./slippage-helpers.ts";
+import {
+  formatDateKey,
+  applyDateRangeFilter,
+  applyAccountFilter,
+  applyNotionalMultiplier,
+  notionalMultiplierInputSchema,
+} from "./slippage-helpers.ts";
 import { withSyncedBlock } from "../middleware/sync-middleware.ts";
 
 /**
@@ -24,6 +34,11 @@ export function registerStrategyMatchesTool(server: McpServer, baseDir: string):
         "Suggest matches between backtest and actual strategies based on P/L correlation when names don't align. Returns confidence scores (0-100), flags unmatchable strategies (systematic divergence), and lists unmatched strategies. Exact name matches auto-confirm at 100% confidence.",
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
+        account: z
+          .string()
+          .optional()
+          .describe("Filter actual reporting trades to a specific Account (case-insensitive)"),
+        notionalMultiplier: notionalMultiplierInputSchema,
         dateRange: z
           .object({
             from: z.string().optional().describe("Start date YYYY-MM-DD"),
@@ -56,6 +71,8 @@ export function registerStrategyMatchesTool(server: McpServer, baseDir: string):
       baseDir,
       async ({
         blockId,
+        account,
+        notionalMultiplier,
         dateRange,
         correlationMethod,
         minOverlapDays,
@@ -82,7 +99,14 @@ export function registerStrategyMatchesTool(server: McpServer, baseDir: string):
             };
           }
 
-          // Apply date range filter to both
+          // Apply account, date range, and notional multiplier
+          actualTrades = applyAccountFilter(actualTrades, account);
+          const effectiveMultiplier = await resolveEffectiveNotionalMultiplier(
+            baseDir,
+            blockId,
+            notionalMultiplier,
+          );
+          actualTrades = applyNotionalMultiplier(actualTrades, effectiveMultiplier);
           backtestTrades = applyDateRangeFilter(backtestTrades, dateRange);
           actualTrades = applyDateRangeFilter(actualTrades, dateRange);
 

@@ -185,9 +185,9 @@ describe("Sync Layer Integration", () => {
       );
       expect(reader.getRows()).toEqual([[-53.1, 5, 1929.35]]);
 
-      // A v4 TAT value was dollars per spread; the v5 hash forces source re-parsing.
+      // A v4 TAT value was dollars per spread; a stale parse-version hash forces source re-parsing.
       await conn.run(
-        "UPDATE trades._sync_metadata SET reportinglog_hash = replace(reportinglog_hash, ':v5', ':v4') WHERE block_id = 'tat-quote'",
+        "UPDATE trades._sync_metadata SET reportinglog_hash = replace(reportinglog_hash, ':v6', ':v4') WHERE block_id = 'tat-quote'",
       );
       await conn.run(
         "UPDATE trades.reporting_data SET initial_premium = -5310 WHERE block_id = 'tat-quote'",
@@ -445,7 +445,7 @@ describe("Sync Layer Integration", () => {
       const conn = await getConnection(testDir);
       await conn.run(
         `UPDATE trades._sync_metadata
-         SET tradelog_hash = replace(tradelog_hash, ':v5', ':v4')
+         SET tradelog_hash = replace(tradelog_hash, ':v6', ':v5')
          WHERE block_id = 'old-parser-block'`,
       );
       await conn.run(`UPDATE trades.trade_data SET pl = -999 WHERE block_id = 'old-parser-block'`);
@@ -460,7 +460,7 @@ describe("Sync Layer Integration", () => {
          WHERE d.block_id = 'old-parser-block'`,
       );
       expect(Number(reader.getRows()[0][0])).toBe(200);
-      expect(String(reader.getRows()[0][1])).toMatch(/:v5$/);
+      expect(String(reader.getRows()[0][1])).toMatch(/:v6$/);
     });
 
     it("persists gross P/L basis and reports basis-aware net P/L", async () => {
