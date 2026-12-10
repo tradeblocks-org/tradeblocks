@@ -8,7 +8,12 @@
 
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { loadBlock, loadReportingLog } from "../utils/block-loader.ts";
+import {
+  loadBlock,
+  loadReportingLog,
+  resolveEffectiveNotionalMultiplier,
+} from "../utils/block-loader.ts";
+import { applyAccountFilter, notionalMultiplierInputSchema } from "./reports/slippage-helpers.ts";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import { withSyncedBlock } from "./middleware/sync-middleware.ts";
 import {
@@ -472,106 +477,123 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
         strategy: z.string().optional().describe("Filter by strategy name (case-insensitive)"),
+        account: z
+          .string()
+          .optional()
+          .describe("Filter actual reporting trades to a specific Account (case-insensitive)"),
         scaling: z
           .enum(["raw", "perContract", "toReported"])
           .optional()
           .describe(
             "P/L scaling mode: raw (as-is), perContract (divide by contracts, default), toReported (scale backtest to actual contract count)",
           ),
+        notionalMultiplier: notionalMultiplierInputSchema,
       }),
     },
-    withSyncedBlock(baseDir, async ({ blockId, strategy, scaling }) => {
-      try {
-        const block = await loadBlock(baseDir, blockId);
-
-        // Load reporting log -- graceful skip if missing (LIVE-04)
-        let actualTrades: ReportingTrade[];
+    withSyncedBlock(
+      baseDir,
+      async ({ blockId, strategy, account, scaling, notionalMultiplier }) => {
         try {
-          actualTrades = await loadReportingLog(baseDir, blockId);
-        } catch {
-          return createToolOutput(
-            `Live alignment for ${blockId}: skipped (no reporting log found)`,
-            {
+          const block = await loadBlock(baseDir, blockId);
+
+          // Load reporting log -- graceful skip if missing (LIVE-04)
+          let actualTrades: ReportingTrade[];
+          try {
+            actualTrades = await loadReportingLog(baseDir, blockId);
+          } catch {
+            return createToolOutput(
+              `Live alignment for ${blockId}: skipped (no reporting log found)`,
+              {
+                blockId,
+                strategy: strategy ?? null,
+                available: false,
+                reason: "no reporting log",
+              },
+            );
+          }
+
+          // Apply strategy and account filters
+          const backtestTrades = applyStrategyFilter(block.trades, strategy);
+          actualTrades = applyStrategyFilter(actualTrades, strategy);
+          actualTrades = applyAccountFilter(actualTrades, account);
+
+          if (backtestTrades.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: strategy
+                    ? `No backtest trades found for strategy "${strategy}" in block "${blockId}".`
+                    : `No backtest trades found in block "${blockId}".`,
+                },
+              ],
+              isError: true as const,
+            };
+          }
+
+          // Call pure calculation engine
+          const effectiveMultiplier = await resolveEffectiveNotionalMultiplier(
+            baseDir,
+            blockId,
+            notionalMultiplier,
+          );
+          const output = analyzeLiveAlignment(backtestTrades, actualTrades, {
+            scaling: scaling ?? "perContract",
+            ...(effectiveMultiplier !== undefined
+              ? { notionalMultiplier: effectiveMultiplier }
+              : {}),
+          });
+
+          if (!output.available) {
+            return createToolOutput(`Live alignment for ${blockId}: skipped (${output.reason})`, {
               blockId,
               strategy: strategy ?? null,
               available: false,
-              reason: "no reporting log",
-            },
-          );
-        }
+              reason: output.reason,
+            });
+          }
 
-        // Apply strategy filter to both sets
-        const backtestTrades = applyStrategyFilter(block.trades, strategy);
-        actualTrades = applyStrategyFilter(actualTrades, strategy);
+          const result = output;
 
-        if (backtestTrades.length === 0) {
+          // Build text summary
+          const da = result.directionAgreement;
+          const ee = result.executionEfficiency;
+          const dq = result.dataQuality;
+          const fmtPct = (v: number) => (v * 100).toFixed(1) + "%";
+          const fmtVal = (v: number | null) => (v !== null ? v.toFixed(2) : "N/A");
+
+          const summary = [
+            `Live alignment for ${blockId}${strategy ? ` (${strategy})` : ""}: ${dq.backtestTradeCount} backtest, ${dq.actualTradeCount} actual, ${dq.matchedTradeCount} matched (${fmtPct(dq.matchRate)})`,
+            `Direction agreement: ${fmtPct(da.overallRate)} (${da.agreementDays}/${da.totalDays} days)`,
+            `Execution efficiency: ${fmtVal(ee.overallEfficiency)}`,
+            `Trend sufficient: ${result.alignmentTrend.sufficientForTrends ? "yes" : "no"}, Direction trend slope: ${result.alignmentTrend.directionTrend?.slope !== undefined ? result.alignmentTrend.directionTrend.slope.toFixed(4) : "N/A"}`,
+          ].join("\n");
+
+          const structuredData = {
+            blockId,
+            strategy: strategy ?? null,
+            available: true,
+            overlapDateRange: result.overlapDateRange,
+            directionAgreement: result.directionAgreement,
+            executionEfficiency: result.executionEfficiency,
+            alignmentTrend: result.alignmentTrend,
+            dataQuality: result.dataQuality,
+          };
+
+          return createToolOutput(summary, structuredData);
+        } catch (error) {
           return {
             content: [
               {
                 type: "text" as const,
-                text: strategy
-                  ? `No backtest trades found for strategy "${strategy}" in block "${blockId}".`
-                  : `No backtest trades found in block "${blockId}".`,
+                text: `Error analyzing live alignment: ${(error as Error).message}`,
               },
             ],
             isError: true as const,
           };
         }
-
-        // Call pure calculation engine
-        const output = analyzeLiveAlignment(backtestTrades, actualTrades, {
-          scaling: scaling ?? "perContract",
-        });
-
-        if (!output.available) {
-          return createToolOutput(`Live alignment for ${blockId}: skipped (${output.reason})`, {
-            blockId,
-            strategy: strategy ?? null,
-            available: false,
-            reason: output.reason,
-          });
-        }
-
-        const result = output;
-
-        // Build text summary
-        const da = result.directionAgreement;
-        const ee = result.executionEfficiency;
-        const dq = result.dataQuality;
-        const fmtPct = (v: number) => (v * 100).toFixed(1) + "%";
-        const fmtVal = (v: number | null) => (v !== null ? v.toFixed(2) : "N/A");
-
-        const summary = [
-          `Live alignment for ${blockId}${strategy ? ` (${strategy})` : ""}: ${dq.backtestTradeCount} backtest, ${dq.actualTradeCount} actual, ${dq.matchedTradeCount} matched (${fmtPct(dq.matchRate)})`,
-          `Direction agreement: ${fmtPct(da.overallRate)} (${da.agreementDays}/${da.totalDays} days)`,
-          `Execution efficiency: ${fmtVal(ee.overallEfficiency)}`,
-          `Trend sufficient: ${result.alignmentTrend.sufficientForTrends ? "yes" : "no"}, Direction trend slope: ${result.alignmentTrend.directionTrend?.slope !== undefined ? result.alignmentTrend.directionTrend.slope.toFixed(4) : "N/A"}`,
-        ].join("\n");
-
-        const structuredData = {
-          blockId,
-          strategy: strategy ?? null,
-          available: true,
-          overlapDateRange: result.overlapDateRange,
-          directionAgreement: result.directionAgreement,
-          executionEfficiency: result.executionEfficiency,
-          alignmentTrend: result.alignmentTrend,
-          dataQuality: result.dataQuality,
-        };
-
-        return createToolOutput(summary, structuredData);
-      } catch (error) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Error analyzing live alignment: ${(error as Error).message}`,
-            },
-          ],
-          isError: true as const,
-        };
-      }
-    }),
+      },
+    ),
   );
 
   // Tool 6: analyze_edge_decay (unified)
@@ -587,6 +609,10 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
         strategy: z.string().optional().describe("Filter by strategy name (case-insensitive)"),
+        account: z
+          .string()
+          .optional()
+          .describe("Filter actual reporting trades to a specific Account (case-insensitive)"),
         recentWindow: z
           .number()
           .min(10)
@@ -594,80 +620,92 @@ export function registerEdgeDecayTools(server: McpServer, baseDir: string): void
           .describe(
             "Number of recent trades for comparison (default: auto-calculated as max(20% of trades, 200))",
           ),
+        notionalMultiplier: notionalMultiplierInputSchema,
       }),
     },
-    withSyncedBlock(baseDir, async ({ blockId, strategy, recentWindow }) => {
-      try {
-        const block = await loadBlock(baseDir, blockId);
-        const trades = applyStrategyFilter(block.trades, strategy);
+    withSyncedBlock(
+      baseDir,
+      async ({ blockId, strategy, account, recentWindow, notionalMultiplier }) => {
+        try {
+          const block = await loadBlock(baseDir, blockId);
+          const trades = applyStrategyFilter(block.trades, strategy);
 
-        if (trades.length === 0) {
+          if (trades.length === 0) {
+            return {
+              content: [
+                {
+                  type: "text" as const,
+                  text: strategy
+                    ? `No trades found for strategy "${strategy}" in block "${blockId}".`
+                    : `No trades found in block "${blockId}".`,
+                },
+              ],
+              isError: true as const,
+            };
+          }
+
+          // Load reporting log -- graceful skip if missing
+          let actualTrades: ReportingTrade[] | undefined;
+          try {
+            const raw = await loadReportingLog(baseDir, blockId);
+            actualTrades = applyAccountFilter(applyStrategyFilter(raw, strategy), account);
+          } catch {
+            actualTrades = undefined;
+          }
+
+          // Call pure synthesis engine
+          const effectiveMultiplier = await resolveEffectiveNotionalMultiplier(
+            baseDir,
+            blockId,
+            notionalMultiplier,
+          );
+          const result = synthesizeEdgeDecay(trades, actualTrades, {
+            recentWindow,
+            ...(effectiveMultiplier !== undefined
+              ? { notionalMultiplier: effectiveMultiplier }
+              : {}),
+          });
+
+          // Build text summary
+          const s = result.summary;
+          const fmtPct = (v: number | null) => (v !== null ? (v * 100).toFixed(1) + "%" : "N/A");
+          const fmtRatio = (v: number | null) => (v !== null ? v.toFixed(2) : "N/A");
+
+          const lines = [
+            `Edge decay analysis for ${blockId}${strategy ? ` (${strategy})` : ""}: ${s.totalTrades} trades, recent window=${s.recentWindow}`,
+            `Win rate: ${fmtPct(s.recentWinRate)} recent vs ${fmtPct(s.historicalWinRate)} historical`,
+            `Profit factor: ${fmtRatio(s.recentProfitFactor)} recent vs ${fmtRatio(s.historicalProfitFactor)} historical`,
+            `Sharpe: ${fmtRatio(s.recentSharpe)} recent vs ${fmtRatio(s.historicalSharpe)} historical`,
+            `Signals: ${result.metadata.signalsRun} run, ${result.metadata.signalsSkipped} skipped`,
+            `Observations: ${s.observationCount} notable (${s.structuralFlagCount} structural flags)`,
+          ];
+
+          if (s.mcProbabilityOfProfit) {
+            lines.push(
+              `MC P(Profit): ${(s.mcProbabilityOfProfit.full * 100).toFixed(1)}% full vs ${(s.mcProbabilityOfProfit.recent * 100).toFixed(1)}% recent`,
+            );
+          }
+          if (s.liveDirectionAgreement !== null) {
+            lines.push(
+              `Live alignment: ${fmtPct(s.liveDirectionAgreement)} direction agreement, ${fmtRatio(s.liveExecutionEfficiency)} efficiency`,
+            );
+          }
+
+          const summaryText = lines.join("\n");
+
+          return createToolOutput(summaryText, result);
+        } catch (error) {
           return {
             content: [
               {
                 type: "text" as const,
-                text: strategy
-                  ? `No trades found for strategy "${strategy}" in block "${blockId}".`
-                  : `No trades found in block "${blockId}".`,
+                text: `Error analyzing edge decay: ${(error as Error).message}`,
               },
             ],
             isError: true as const,
           };
         }
-
-        // Load reporting log -- graceful skip if missing
-        let actualTrades: ReportingTrade[] | undefined;
-        try {
-          const raw = await loadReportingLog(baseDir, blockId);
-          actualTrades = applyStrategyFilter(raw, strategy);
-        } catch {
-          actualTrades = undefined;
-        }
-
-        // Call pure synthesis engine
-        const result = synthesizeEdgeDecay(trades, actualTrades, {
-          recentWindow,
-        });
-
-        // Build text summary
-        const s = result.summary;
-        const fmtPct = (v: number | null) => (v !== null ? (v * 100).toFixed(1) + "%" : "N/A");
-        const fmtRatio = (v: number | null) => (v !== null ? v.toFixed(2) : "N/A");
-
-        const lines = [
-          `Edge decay analysis for ${blockId}${strategy ? ` (${strategy})` : ""}: ${s.totalTrades} trades, recent window=${s.recentWindow}`,
-          `Win rate: ${fmtPct(s.recentWinRate)} recent vs ${fmtPct(s.historicalWinRate)} historical`,
-          `Profit factor: ${fmtRatio(s.recentProfitFactor)} recent vs ${fmtRatio(s.historicalProfitFactor)} historical`,
-          `Sharpe: ${fmtRatio(s.recentSharpe)} recent vs ${fmtRatio(s.historicalSharpe)} historical`,
-          `Signals: ${result.metadata.signalsRun} run, ${result.metadata.signalsSkipped} skipped`,
-          `Observations: ${s.observationCount} notable (${s.structuralFlagCount} structural flags)`,
-        ];
-
-        if (s.mcProbabilityOfProfit) {
-          lines.push(
-            `MC P(Profit): ${(s.mcProbabilityOfProfit.full * 100).toFixed(1)}% full vs ${(s.mcProbabilityOfProfit.recent * 100).toFixed(1)}% recent`,
-          );
-        }
-        if (s.liveDirectionAgreement !== null) {
-          lines.push(
-            `Live alignment: ${fmtPct(s.liveDirectionAgreement)} direction agreement, ${fmtRatio(s.liveExecutionEfficiency)} efficiency`,
-          );
-        }
-
-        const summaryText = lines.join("\n");
-
-        return createToolOutput(summaryText, result);
-      } catch (error) {
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Error analyzing edge decay: ${(error as Error).message}`,
-            },
-          ],
-          isError: true as const,
-        };
-      }
-    }),
+      },
+    ),
   );
 }

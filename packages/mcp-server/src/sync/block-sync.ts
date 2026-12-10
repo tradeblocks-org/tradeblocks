@@ -305,8 +305,8 @@ async function insertReportingBatch(
   const batchTickers = tickers.slice(startIdx, startIdx + batchSize);
   if (batch.length === 0) return;
 
-  // Each row has 15 columns: block_id + 13 reporting fields + ticker
-  const columnsPerRow = 15;
+  // Each row has 16 columns: block_id + 14 reporting fields (including account) + ticker
+  const columnsPerRow = 16;
   const placeholders: string[] = [];
   const params: (string | number | null)[] = [];
 
@@ -321,6 +321,7 @@ async function insertReportingBatch(
       formatDateForDb(trade.dateOpened),
       trade.timeOpened || null,
       trade.strategy || null,
+      trade.account || null,
       trade.legs || null,
       trade.initialPremium ?? null,
       trade.numContracts ?? 1,
@@ -337,7 +338,7 @@ async function insertReportingBatch(
 
   const sql = `
     INSERT INTO trades.reporting_data (
-      block_id, date_opened, time_opened, strategy, legs, initial_premium,
+      block_id, date_opened, time_opened, strategy, account, legs, initial_premium,
       num_contracts, pl, date_closed, time_closed, closing_price,
       avg_closing_cost, reason_for_close, opening_price, ticker
     ) VALUES ${placeholders.join(", ")}
@@ -356,8 +357,9 @@ async function insertReportingBatch(
  * v3: Preserve reported P/L provenance and parse formatted/aliased Option Omega fields
  * v4: Reject gross-before-fees rows whose fee fields are unavailable
  * v5: Re-express TAT reporting initial premium as a signed per-share quote
+ * v6: Preserve reporting log Account column in trades.reporting_data
  */
-const PARSE_VERSION = "v5";
+const PARSE_VERSION = "v6";
 
 function versionedHash(hash: string): string {
   return `${hash}:${PARSE_VERSION}`;

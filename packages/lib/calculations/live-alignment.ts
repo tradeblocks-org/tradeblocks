@@ -13,7 +13,13 @@
 
 import type { Trade } from "../models/trade.ts";
 import type { ReportingTrade } from "../models/reporting-trade.ts";
-import { formatDateKey, calculateScaledPl, getMonthKey } from "./trade-matching.ts";
+import {
+  formatDateKey,
+  calculateScaledPl,
+  getMonthKey,
+  applyNotionalMultiplier,
+  type NotionalMultiplierConfig,
+} from "./trade-matching.ts";
 import { matchTradeSets } from "./trade-set-alignment.ts";
 import { computeTrends, type TrendResult } from "./trend-detection.ts";
 
@@ -24,6 +30,8 @@ import { computeTrends, type TrendResult } from "./trend-detection.ts";
 export interface LiveAlignmentOptions {
   /** Scaling mode for P/L comparison. Default: 'perContract'. */
   scaling?: "raw" | "perContract" | "toReported";
+  /** Optional per-block or per-strategy notional multiplier applied to live values before comparison (default: 1). */
+  notionalMultiplier?: NotionalMultiplierConfig;
 }
 
 export interface DirectionAgreementResult {
@@ -264,11 +272,12 @@ export function analyzeLiveAlignment(
   options?: LiveAlignmentOptions,
 ): LiveAlignmentOutput {
   const scaling = options?.scaling ?? "perContract";
+  const scaledActualTrades = applyNotionalMultiplier(actualTrades, options?.notionalMultiplier);
   const warnings: string[] = [];
 
   // Compute date ranges
   const backtestRange = getDateRange(backtestTrades);
-  const actualRange = getDateRange(actualTrades);
+  const actualRange = getDateRange(scaledActualTrades);
 
   // Compute overlap
   let overlapRange: { from: string; to: string } | null = null;
@@ -283,13 +292,13 @@ export function analyzeLiveAlignment(
 
   // Filter trades to overlap period
   let filteredBacktest = backtestTrades;
-  let filteredActual = actualTrades;
+  let filteredActual = scaledActualTrades;
   if (overlapRange) {
     filteredBacktest = backtestTrades.filter((t) => {
       const d = formatDateKey(new Date(t.dateOpened));
       return d >= overlapRange!.from && d <= overlapRange!.to;
     });
-    filteredActual = actualTrades.filter((t) => {
+    filteredActual = scaledActualTrades.filter((t) => {
       const d = formatDateKey(new Date(t.dateOpened));
       return d >= overlapRange!.from && d <= overlapRange!.to;
     });
@@ -301,7 +310,7 @@ export function analyzeLiveAlignment(
   }
 
   const outsideOverlapBacktestCount = backtestTrades.length - filteredBacktest.length;
-  const outsideOverlapActualCount = actualTrades.length - filteredActual.length;
+  const outsideOverlapActualCount = scaledActualTrades.length - filteredActual.length;
   if (overlapRange && (outsideOverlapBacktestCount > 0 || outsideOverlapActualCount > 0)) {
     warnings.push(
       `${outsideOverlapBacktestCount} backtest trade(s) and ${outsideOverlapActualCount} actual trade(s) fall outside the shared overlap window and are excluded from alignment metrics`,
@@ -311,7 +320,7 @@ export function analyzeLiveAlignment(
   if (backtestTrades.length === 0) {
     warnings.push("No backtest trades provided");
   }
-  if (actualTrades.length === 0) {
+  if (scaledActualTrades.length === 0) {
     warnings.push("No actual trades provided");
   }
 

@@ -82,6 +82,7 @@ export function getMonthKey(dateStr: string): string {
 export interface MatchedTradeData {
   date: string;
   strategy: string;
+  account?: string;
   timeOpened: string;
   totalSlippage: number;
   openingVix?: number;
@@ -90,6 +91,105 @@ export interface MatchedTradeData {
   movement?: number;
   hourOfDay: number | null;
   contracts: number;
+}
+
+/**
+ * Per-block scalar or per-strategy map of positive finite notional multipliers
+ * applied to live reporting trade dollar/price values before comparison against
+ * backtest trades (e.g. 10 for XSP live vs SPX backtest). Defaults to 1 when omitted.
+ */
+export type NotionalMultiplierConfig = number | Record<string, number>;
+
+function validateNotionalMultiplierValue(value: number, label = "notionalMultiplier"): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`${label} must be a finite positive number`);
+  }
+  return value;
+}
+
+/**
+ * Validate a notionalMultiplier configuration (scalar or per-strategy map).
+ */
+export function validateNotionalMultiplierConfig(config: NotionalMultiplierConfig): void {
+  if (typeof config === "number") {
+    validateNotionalMultiplierValue(config);
+    return;
+  }
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("notionalMultiplier must be a positive number or strategy-to-number map");
+  }
+  for (const [key, value] of Object.entries(config)) {
+    validateNotionalMultiplierValue(value, `notionalMultiplier["${key}"]`);
+  }
+}
+
+/**
+ * Resolve the effective notional multiplier for a given strategy name.
+ * Lookup order for map configs: exact key -> case-insensitive trimmed key -> "*" / "default" -> 1.
+ */
+export function resolveNotionalMultiplier(
+  strategy: string,
+  notionalMultiplier?: NotionalMultiplierConfig,
+): number {
+  if (notionalMultiplier === undefined) return 1;
+  if (typeof notionalMultiplier === "number") {
+    return validateNotionalMultiplierValue(notionalMultiplier);
+  }
+  validateNotionalMultiplierConfig(notionalMultiplier);
+
+  if (Object.hasOwn(notionalMultiplier, strategy)) {
+    return notionalMultiplier[strategy];
+  }
+  const needle = strategy.trim().toLowerCase();
+  for (const [key, value] of Object.entries(notionalMultiplier)) {
+    if (key.trim().toLowerCase() === needle) {
+      return value;
+    }
+  }
+  if (Object.hasOwn(notionalMultiplier, "*")) {
+    return notionalMultiplier["*"];
+  }
+  if (Object.hasOwn(notionalMultiplier, "default")) {
+    return notionalMultiplier["default"];
+  }
+  return 1;
+}
+
+/**
+ * Scale live reporting trade dollar/price fields by a notional multiplier before
+ * backtest comparison. Returns the original array unchanged when multiplier is
+ * omitted or effectively 1 for all trades.
+ */
+export function applyNotionalMultiplier(
+  trades: ReportingTrade[],
+  notionalMultiplier?: NotionalMultiplierConfig,
+): ReportingTrade[] {
+  if (notionalMultiplier === undefined) return trades;
+  validateNotionalMultiplierConfig(notionalMultiplier);
+  if (typeof notionalMultiplier === "number" && notionalMultiplier === 1) {
+    return trades;
+  }
+
+  let changed = false;
+  const scaled = trades.map((trade) => {
+    const multiplier = resolveNotionalMultiplier(trade.strategy, notionalMultiplier);
+    if (multiplier === 1) return trade;
+    changed = true;
+    return {
+      ...trade,
+      pl: trade.pl * multiplier,
+      openingPrice: trade.openingPrice * multiplier,
+      initialPremium: trade.initialPremium * multiplier,
+      ...(trade.closingPrice !== undefined
+        ? { closingPrice: trade.closingPrice * multiplier }
+        : {}),
+      ...(trade.avgClosingCost !== undefined
+        ? { avgClosingCost: trade.avgClosingCost * multiplier }
+        : {}),
+    };
+  });
+
+  return changed ? scaled : trades;
 }
 
 /**
@@ -123,6 +223,18 @@ export function applyStrategyFilter<T extends { strategy: string }>(
 }
 
 /**
+ * Apply account filter to reporting trades (case-insensitive trimmed match).
+ */
+export function applyAccountFilter<T extends { account?: string }>(
+  trades: T[],
+  account?: string,
+): T[] {
+  if (!account) return trades;
+  const needle = account.trim().toLowerCase();
+  return trades.filter((t) => t.account !== undefined && t.account.trim().toLowerCase() === needle);
+}
+
+/**
  * Calculate scaled P/L values for slippage comparison
  */
 export function calculateScaledPl(
@@ -131,13 +243,15 @@ export function calculateScaledPl(
   btContracts: number,
   actualContracts: number,
   scaling: "raw" | "perContract" | "toReported",
+  notionalMultiplier = 1,
 ): { scaledBtPl: number; scaledActualPl: number } {
+  validateNotionalMultiplierValue(notionalMultiplier);
   let scaledBtPl = btPl;
-  let scaledActualPl = actualPl;
+  let scaledActualPl = notionalMultiplier === 1 ? actualPl : actualPl * notionalMultiplier;
 
   if (scaling === "perContract") {
     scaledBtPl = btContracts > 0 ? btPl / btContracts : 0;
-    scaledActualPl = actualContracts > 0 ? actualPl / actualContracts : 0;
+    scaledActualPl = actualContracts > 0 ? scaledActualPl / actualContracts : 0;
   } else if (scaling === "toReported") {
     if (btContracts > 0 && actualContracts > 0) {
       const scalingFactor = actualContracts / btContracts;
@@ -157,22 +271,24 @@ export function matchTrades(
   backtestTrades: Trade[],
   actualTrades: ReportingTrade[],
   scaling: "raw" | "perContract" | "toReported",
+  notionalMultiplier?: NotionalMultiplierConfig,
 ): {
   matchedTrades: MatchedTradeData[];
   unmatchedBacktestCount: number;
   unmatchedActualCount: number;
 } {
+  const scaledActualTrades = applyNotionalMultiplier(actualTrades, notionalMultiplier);
   const {
     matched,
     unmatchedBacktestIndices,
     unmatchedActualIndices,
     unusableBacktest,
     unusableActual,
-  } = matchTradeSets(backtestTrades, actualTrades);
+  } = matchTradeSets(backtestTrades, scaledActualTrades);
 
   const matchedTrades: MatchedTradeData[] = matched.map(({ backtestIndex, actualIndex }) => {
     const btTrade = backtestTrades[backtestIndex];
-    const actualTrade = actualTrades[actualIndex];
+    const actualTrade = scaledActualTrades[actualIndex];
     const { scaledBtPl, scaledActualPl } = calculateScaledPl(
       btTrade.pl,
       actualTrade.pl,
@@ -184,6 +300,7 @@ export function matchTrades(
     return {
       date: formatDateKey(new Date(btTrade.dateOpened)),
       strategy: btTrade.strategy,
+      ...(actualTrade.account !== undefined ? { account: actualTrade.account } : {}),
       timeOpened: truncateTimeToMinute(btTrade.timeOpened),
       // Total slippage = actual P/L - backtest P/L (after scaling)
       totalSlippage: scaledActualPl - scaledBtPl,
