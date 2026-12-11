@@ -880,3 +880,37 @@ describe("resolveOODateRange", () => {
     expect(result).toBeNull();
   });
 });
+
+describe("expiration minute", () => {
+  test("a leg at 16:00 on its expiry day gets the intrinsic delta, not null", () => {
+    const legs = [
+      { occTicker: "SPXW250115P06000000", quantity: -1, entryPrice: 2, multiplier: 100 },
+    ];
+    const bar = (time: string, mid: number) => ({
+      ticker: "SPXW250115P06000000",
+      date: "2025-01-15",
+      time,
+      open: mid,
+      high: mid,
+      low: mid,
+      close: mid,
+      bid: mid - 0.1,
+      ask: mid + 0.1,
+      volume: 0,
+    });
+    const path = computeStrategyPnlPath(legs, [[bar("15:59", 10.5), bar("16:00", 12)]], {
+      underlyingPrices: new Map([
+        ["2025-01-15 15:59", 5990],
+        ["2025-01-15 16:00", 5988],
+      ]),
+      sortedTimestamps: ["2025-01-15 15:59", "2025-01-15 16:00"],
+      legs: [{ strike: 6000, type: "P", expiryDate: "2025-01-15" }],
+      riskFreeRate: 0.045,
+      dividendYield: 0.015,
+    });
+    const atExpiry = path[1].legGreeks?.[0];
+    expect(atExpiry?.delta).toBe(-1); // put in the money
+    expect(atExpiry?.iv).toBeNull(); // decomposition keeps its intrinsic step
+    expect(path[1].netDelta).toBe(1); // short put: -1 contract x -1 delta
+  });
+});

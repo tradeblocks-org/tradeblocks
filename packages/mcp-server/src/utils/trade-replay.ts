@@ -626,6 +626,28 @@ export function computeStrategyPnlPath(
             const barMs = new Date(byy, bmm - 1, bdd).getTime() + (hh * 60 + min) * 60 * 1000;
             const dte = (expiryMs - barMs) / (1000 * 60 * 60 * 24);
 
+            if (dte <= 0 && dateStr === legCfg.expiryDate) {
+              // At expiration the leg is its intrinsic value: delta is +1/-1 in the
+              // money, 0 out of it (1/2 at the strike), the other greeks 0. No IV, so
+              // the decomposition's step into expiry keeps pricing it at intrinsic.
+              const itm =
+                legCfg.type === "C"
+                  ? Math.sign(underlyingPrice - legCfg.strike)
+                  : Math.sign(legCfg.strike - underlyingPrice);
+              const absDelta = itm > 0 ? 1 : itm < 0 ? 0 : 0.5;
+              const g: GreeksResult = {
+                delta: legCfg.type === "C" ? absDelta : -absDelta,
+                gamma: 0,
+                theta: 0,
+                vega: 0,
+                iv: null,
+              };
+              legGreeksArr.push(g);
+              allNull = false;
+              const weight = (legs[j].quantity * legs[j].multiplier) / 100;
+              netDelta += g.delta! * weight;
+              continue;
+            }
             if (dte <= 0) {
               legGreeksArr.push({ delta: null, gamma: null, theta: null, vega: null, iv: null });
               continue;
