@@ -880,3 +880,37 @@ describe("resolveOODateRange", () => {
     expect(result).toBeNull();
   });
 });
+
+describe("below-bound mid", () => {
+  test("an in-the-money leg whose mid is below its lower bound still gets an IV", () => {
+    const legs = [
+      { occTicker: "SPXW250115P06000000", quantity: -1, entryPrice: 2, multiplier: 100 },
+    ];
+    const bar = (time: string, mid: number) => ({
+      ticker: "SPXW250115P06000000",
+      date: "2025-01-15",
+      time,
+      open: mid,
+      high: mid,
+      low: mid,
+      close: mid,
+      bid: mid - 0.1,
+      ask: mid + 0.1,
+      volume: 0,
+    });
+    // Spot 5990 gives intrinsic 10; the quote (taken seconds earlier) says 8.
+    const path = computeStrategyPnlPath(legs, [[bar("15:00", 8), bar("15:01", 12)]], {
+      underlyingPrices: new Map([
+        ["2025-01-15 15:00", 5990],
+        ["2025-01-15 15:01", 5988],
+      ]),
+      sortedTimestamps: ["2025-01-15 15:00", "2025-01-15 15:01"],
+      legs: [{ strike: 6000, type: "P", expiryDate: "2025-01-15" }],
+      riskFreeRate: 0.045,
+      dividendYield: 0.015,
+    });
+    expect(path[0].legPrices[0]).toBe(8);
+    expect(path[0].legGreeks?.[0]?.iv).toEqual(expect.any(Number));
+    expect(path[0].legGreeks?.[0]?.iv).toBeGreaterThan(0);
+  });
+});
