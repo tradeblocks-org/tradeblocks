@@ -889,8 +889,29 @@ describe("replay_trade integration", () => {
       );
 
       await expect(replaySpySpread()).rejects.toThrow(
-        /leg 2 SPY250117C00475000: 3 quote rows, none usable \(bid and ask must both be positive, at or after 09:32 ET\)/,
+        /leg 2 SPY250117C00475000: 3 quote rows, none usable \(bid and ask must both be positive, or bid 0 with ask at most 0\.1, at or after 09:32 ET\)/,
       );
+    });
+
+    test("a no-bid wing (bid 0, ask <= 0.10 all session) replays instead of refusing the trade", async () => {
+      await seedOptionQuotes("SPY250117C00470000", "SPY", SPY_470C_BARS);
+      await stores.quote.writeQuotes(
+        "SPY",
+        "2025-01-17",
+        ["09:32", "09:33", "09:34"].map((time) => ({
+          occ_ticker: "SPY250117C00475000",
+          timestamp: `2025-01-17 ${time}`,
+          bid: 0,
+          ask: 0.05,
+        })),
+      );
+
+      const replay = await replaySpySpread();
+      expect(replay.legs.map((leg) => leg.occTicker)).toEqual([
+        "SPY250117C00470000",
+        "SPY250117C00475000",
+      ]);
+      expect(replay.pnlPath.length).toBeGreaterThan(0);
     });
 
     test("a quote-read failure is surfaced, not read as missing data", async () => {

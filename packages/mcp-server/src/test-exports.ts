@@ -290,6 +290,7 @@ export {
   markPrice,
   isUsableQuote,
   SESSION_OPEN_CUTOFF,
+  NO_BID_MAX_ASK,
   isPossibleSpxAmMonthlyExpiry,
   spxPmSeries,
   chooseLegQuotes,
