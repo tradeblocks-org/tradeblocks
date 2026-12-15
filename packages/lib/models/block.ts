@@ -89,6 +89,8 @@ export interface ProcessedBlock {
     annualizationFactor: number;
     confidenceLevel: number;
     combineLegGroups?: boolean; // For strategies with multiple entries per timestamp
+    /** Optional per-block or per-strategy notional multiplier applied to live reporting values before comparison (default: 1). */
+    notionalMultiplier?: number | Record<string, number>;
   };
 }
 

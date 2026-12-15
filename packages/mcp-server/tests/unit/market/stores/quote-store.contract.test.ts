@@ -12,6 +12,8 @@
  *   - getCoverage reports written dates per underlying
  */
 import { describe, it, expect, beforeEach, afterEach } from "@jest/globals";
+import { existsSync } from "fs";
+import * as path from "path";
 import { ParquetQuoteStore } from "../../../../src/test-exports.ts";
 import {
   buildStoreFixture,
@@ -163,7 +165,32 @@ describe("ParquetQuoteStore XNYS partition boundary", () => {
     const { store, fixture } = await makeParquetQuote();
     try {
       await store.writeQuotes("SPX", "2026-07-02", makeQuotes(SPX_CALL, "2026-07-02"));
-      await store.writeQuotes("SPX", "2026-07-03", makeQuotes(SPX_CALL, "2026-07-03"));
+      // Plant a pre-existing holiday partition directly via writeFromSelect so
+      // this test exercises read-side exclusion rather than write-side skipping.
+      const holidaySelect = `
+        SELECT * FROM (VALUES
+          ('SPX', '2026-07-03', '${SPX_CALL}', '09:30', 1.0, 1.1, 1.05, NULL::BIGINT, NULL::VARCHAR),
+          ('SPX', '2026-07-03', '${SPX_CALL}', '10:30', 1.2, 1.3, 1.25, NULL::BIGINT, NULL::VARCHAR),
+          ('SPX', '2026-07-03', '${SPX_CALL}', '15:45', 1.4, 1.5, 1.45, NULL::BIGINT, NULL::VARCHAR)
+        ) t(underlying, date, ticker, time, bid, ask, mid, last_updated_ns, source)
+      `;
+      const { rowCount } = await store.writeFromSelect(
+        { underlying: "SPX", date: "2026-07-03" },
+        holidaySelect,
+      );
+      expect(rowCount).toBe(3);
+      expect(
+        existsSync(
+          path.join(
+            fixture.ctx.dataDir,
+            "market",
+            "option_quote_minutes",
+            "underlying=SPX",
+            "date=2026-07-03",
+            "data.parquet",
+          ),
+        ),
+      ).toBe(true);
 
       const result = await store.readQuotes([SPX_CALL], "2026-07-02", "2026-07-06");
       expect(result.get(SPX_CALL)?.map((quote) => quote.timestamp.slice(0, 10))).toEqual([

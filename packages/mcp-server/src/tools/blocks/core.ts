@@ -7,6 +7,7 @@
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { loadBlock, listBlocks, loadReportingLog } from "../../utils/block-loader.ts";
+import { applyAccountFilter } from "../reports/slippage-helpers.ts";
 import { resolveStartingCapital } from "../../utils/starting-capital.ts";
 import {
   createToolOutput,
@@ -302,12 +303,16 @@ export function registerCoreBlockTools(server: McpServer, baseDir: string): void
     "get_reporting_log_stats",
     {
       description:
-        "Get detailed statistics about actual trade execution from reporting log. Returns per-strategy breakdown with trade counts, win rates, P&L, and contract counts. Use blockId from list_blocks. Returns null if no reporting log exists for the block.",
+        "Get detailed statistics about actual trade execution from reporting log. Returns per-strategy (and per-account when Account is present) breakdown with trade counts, win rates, P&L, and contract counts. Use blockId from list_blocks. Returns null if no reporting log exists for the block.",
       inputSchema: z.object({
         blockId: z.string().describe("Block ID from list_blocks"),
+        account: z
+          .string()
+          .optional()
+          .describe("Optional Account filter (case-insensitive) to scope reporting stats"),
       }),
     },
-    withSyncedBlock(baseDir, async ({ blockId }) => {
+    withSyncedBlock(baseDir, async ({ blockId, account }) => {
       try {
         let trades;
         try {
@@ -323,12 +328,16 @@ export function registerCoreBlockTools(server: McpServer, baseDir: string): void
           };
         }
 
+        trades = applyAccountFilter(trades, account);
+
         if (trades.length === 0) {
           return {
             content: [
               {
                 type: "text",
-                text: `Reporting log exists but contains no valid trades for block: ${blockId}.`,
+                text: account
+                  ? `No reporting log trades found for account "${account}" in block: ${blockId}.`
+                  : `Reporting log exists but contains no valid trades for block: ${blockId}.`,
               },
             ],
           };
@@ -368,12 +377,54 @@ export function registerCoreBlockTools(server: McpServer, baseDir: string): void
         const dateRange = { start: openDays[0], end: openDays[openDays.length - 1] };
         const strategies = Array.from(strategyTrades.keys()).sort();
 
+        // Optional per-account breakdown when Account column is populated
+        const accountTrades = new Map<string, typeof trades>();
+        for (const trade of trades) {
+          if (trade.account) {
+            const key = trade.account.trim();
+            if (!accountTrades.has(key)) accountTrades.set(key, []);
+            accountTrades.get(key)!.push(trade);
+          }
+        }
+        const accounts = Array.from(accountTrades.keys()).sort();
+        const byAccount: Record<
+          string,
+          {
+            tradeCount: number;
+            winRate: number;
+            totalPL: number;
+            avgPL: number;
+            contractCount: number;
+            strategies: string[];
+          }
+        > = {};
+        for (const [acct, acctTradeList] of accountTrades) {
+          const tradeCount = acctTradeList.length;
+          const winningTrades = acctTradeList.filter((t) => t.pl > 0).length;
+          const winRate = tradeCount > 0 ? winningTrades / tradeCount : 0;
+          const acctTotalPL = acctTradeList.reduce((sum, t) => sum + t.pl, 0);
+          const avgPL = tradeCount > 0 ? acctTotalPL / tradeCount : 0;
+          const contractCount = acctTradeList.reduce((sum, t) => sum + t.numContracts, 0);
+          const acctStrategies = Array.from(
+            new Set(acctTradeList.map((t) => t.strategy.trim())),
+          ).sort();
+          byAccount[acct] = {
+            tradeCount,
+            winRate,
+            totalPL: acctTotalPL,
+            avgPL,
+            contractCount,
+            strategies: acctStrategies,
+          };
+        }
+
         // Brief summary for user display
-        const summary = `Reporting Log: ${blockId} | ${trades.length} trades | ${strategies.length} strategies | Total P&L: ${formatCurrency(totalPL)}`;
+        const summary = `Reporting Log: ${blockId}${account ? ` (account=${account})` : ""} | ${trades.length} trades | ${strategies.length} strategies | Total P&L: ${formatCurrency(totalPL)}`;
 
         // Build structured data for Claude reasoning
         const structuredData = {
           blockId,
+          ...(account ? { account } : {}),
           totalTrades: trades.length,
           invalidTrades: 0,
           totalPL,
@@ -381,6 +432,7 @@ export function registerCoreBlockTools(server: McpServer, baseDir: string): void
           strategyCount: strategies.length,
           strategies,
           byStrategy,
+          ...(accounts.length > 0 ? { accounts, byAccount } : {}),
           calculatedAt: new Date().toISOString(),
           stale: false,
         };

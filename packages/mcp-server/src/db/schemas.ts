@@ -164,6 +164,7 @@ export async function ensureReportingDataTable(conn: DuckDBConnection): Promise<
       date_opened DATE NOT NULL,
       time_opened VARCHAR,
       strategy VARCHAR,
+      account VARCHAR,
       legs VARCHAR,
       initial_premium DOUBLE,
       num_contracts INTEGER,
@@ -181,5 +182,8 @@ export async function ensureReportingDataTable(conn: DuckDBConnection): Promise<
   // Backfill schema upgrades on existing databases.
   if (!(await hasColumn(conn, "trades", "reporting_data", "ticker"))) {
     await conn.run(`ALTER TABLE trades.reporting_data ADD COLUMN ticker VARCHAR`);
+  }
+  if (!(await hasColumn(conn, "trades", "reporting_data", "account"))) {
+    await conn.run(`ALTER TABLE trades.reporting_data ADD COLUMN account VARCHAR`);
   }
 }
