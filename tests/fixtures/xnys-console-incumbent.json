@@ -1,5 +1,5 @@
 {
-  "source": "Captured 2026-10-15 from incumbent enterprise-console/lib/brokerage/xnys-calendar.ts before cutover; every date 2013-01-01..2030-12-31.",
+  "source": "Captured 2026-10-15 from reference XNYS calendar fixture; every date 2013-01-01..2030-12-31.",
   "sessions": [
     "2013-01-02",
     "2013-01-03",

@@ -25,6 +25,7 @@ import type {
   GreekColumn,
 } from "./types.ts";
 import { listXnysSessionPartitionValues } from "./coverage.ts";
+import { isXnysSessionDate } from "../provenance/xnys-session-calendar.ts";
 import { resolveMarketDir, writeQuoteMinutesPartition } from "../../db/market-datasets.ts";
 import { extractRoot } from "../tickers/resolver.ts";
 import {
@@ -60,9 +61,64 @@ function parseQuoteRow(row: unknown[]): QuoteRow {
   };
 }
 
+function checkWritableXnysDate(date: string): "open" | "closed" | "invalid" {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return "invalid";
+  const parsed = new Date(`${date}T00:00:00.000Z`);
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+    return "invalid";
+  }
+  try {
+    return isXnysSessionDate(date) ? "open" : "closed";
+  } catch (error) {
+    // Out-of-horizon historical/future dates remain writable; only known
+    // closures within the bounded XNYS calendar revision are rejected.
+    if (error instanceof RangeError) return "open";
+    return "invalid";
+  }
+}
+
+function isValidQuotePrice(q: QuoteRow): boolean {
+  return (
+    Number.isFinite(q.bid) && q.bid >= 0 && Number.isFinite(q.ask) && q.ask > 0 && q.bid <= q.ask
+  );
+}
+
 export class ParquetQuoteStore extends QuoteStore {
   async writeQuotes(underlying: string, date: string, quotes: QuoteRow[]): Promise<void> {
     if (quotes.length === 0) return;
+
+    const dateStatus = checkWritableXnysDate(date);
+    if (dateStatus === "closed") {
+      console.warn(
+        `ParquetQuoteStore.writeQuotes: skipping closed XNYS session date ` +
+          `(underlying=${underlying} date=${date} rows=${quotes.length})`,
+      );
+      return;
+    }
+    if (dateStatus === "invalid") {
+      console.warn(
+        `ParquetQuoteStore.writeQuotes: skipping invalid date ` +
+          `(underlying=${underlying} date=${date} rows=${quotes.length})`,
+      );
+      return;
+    }
+
+    const cleanQuotes = quotes.filter(isValidQuotePrice);
+    const dropped = quotes.length - cleanQuotes.length;
+    if (dropped > 0) {
+      console.warn(
+        `ParquetQuoteStore.writeQuotes: dropped ${dropped}/${quotes.length} invalid quotes ` +
+          `(underlying=${underlying} date=${date})`,
+      );
+    }
+    if (cleanQuotes.length === 0) {
+      console.warn(
+        `ParquetQuoteStore.writeQuotes: skipping write — all ${quotes.length} quotes filtered ` +
+          `(underlying=${underlying} date=${date})`,
+      );
+      return;
+    }
+
     // Append rows via DuckDBAppender (typed per-column, no SQL parse overhead)
     // rather than a parameterized INSERT with O(N) placeholders — the latter
     // forces DuckDB to parse a multi-megabyte SQL statement before a single
@@ -85,7 +141,7 @@ export class ParquetQuoteStore extends QuoteStore {
     try {
       const appender = await this.ctx.conn.createAppender(staging);
       try {
-        for (const q of quotes) {
+        for (const q of cleanQuotes) {
           // QuoteRow.timestamp is "YYYY-MM-DD HH:MM" — split into date/time.
           // If the timestamp omits the time (legacy producers), default to 09:30.
           const spaceIdx = q.timestamp.indexOf(" ");
@@ -135,6 +191,7 @@ export class ParquetQuoteStore extends QuoteStore {
         `date=${date}`,
         "data.parquet",
       );
+      let retainedExistingRows = 0;
       if (existsSync(existingFile)) {
         const source = readParquetFilesSql([existingFile]);
         const columns = await describeQueryColumns(this.ctx.conn, `SELECT * FROM ${source}`);
@@ -143,13 +200,24 @@ export class ParquetQuoteStore extends QuoteStore {
         selectQuery += ` UNION ALL
           SELECT ${projection} FROM ${source} AS q
           WHERE q.ticker NOT IN (SELECT ticker FROM "${staging}")`;
+        if (dropped > 0) {
+          const retainedReader = await this.ctx.conn.runAndReadAll(
+            `SELECT COUNT(*)::BIGINT FROM ${source} AS q
+             WHERE q.ticker NOT IN (SELECT ticker FROM "${staging}")`,
+          );
+          retainedExistingRows = Number(retainedReader.getRows()[0][0]);
+        }
       }
+      const quality =
+        dropped === 0
+          ? ({ kind: "writer-input-complete" } as const)
+          : { inputRows: quotes.length + retainedExistingRows, droppedRows: dropped };
       await writeQuoteMinutesPartition(this.ctx.conn, {
         dataDir: this.ctx.dataDir,
         underlying,
         date,
         selectQuery,
-        quality: { kind: "writer-input-complete" },
+        quality,
       });
     } finally {
       try {

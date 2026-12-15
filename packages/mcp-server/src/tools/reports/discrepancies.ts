@@ -6,14 +6,20 @@
 
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { loadBlock, loadReportingLog } from "../../utils/block-loader.ts";
+import {
+  loadBlock,
+  loadReportingLog,
+  resolveEffectiveNotionalMultiplier,
+} from "../../utils/block-loader.ts";
 import { createToolOutput, formatPercent, formatCurrency } from "../../utils/output-formatter.ts";
 import type { ReportingTrade } from "@tradeblocks/lib";
 import { pearsonCorrelation, kendallTau } from "@tradeblocks/lib";
 import {
   applyStrategyFilter,
+  applyAccountFilter,
   applyDateRangeFilter,
   matchTrades,
+  notionalMultiplierInputSchema,
   type MatchedTradeData,
 } from "./slippage-helpers.ts";
 import { withSyncedBlock } from "../middleware/sync-middleware.ts";
@@ -30,6 +36,11 @@ export function registerDiscrepancyTool(server: McpServer, baseDir: string): voi
       inputSchema: z.object({
         blockId: z.string().describe("Block folder name"),
         strategy: z.string().optional().describe("Filter to specific strategy name"),
+        account: z
+          .string()
+          .optional()
+          .describe("Filter actual reporting trades to a specific Account (case-insensitive)"),
+        notionalMultiplier: notionalMultiplierInputSchema,
         dateRange: z
           .object({
             from: z.string().optional().describe("Start date YYYY-MM-DD"),
@@ -63,6 +74,8 @@ export function registerDiscrepancyTool(server: McpServer, baseDir: string): voi
       async ({
         blockId,
         strategy,
+        account,
+        notionalMultiplier,
         dateRange,
         scaling,
         correlationMethod,
@@ -92,6 +105,7 @@ export function registerDiscrepancyTool(server: McpServer, baseDir: string): voi
           // Apply filters
           backtestTrades = applyStrategyFilter(backtestTrades, strategy);
           actualTrades = applyStrategyFilter(actualTrades, strategy);
+          actualTrades = applyAccountFilter(actualTrades, account);
           backtestTrades = applyDateRangeFilter(backtestTrades, dateRange);
           actualTrades = applyDateRangeFilter(actualTrades, dateRange);
 
@@ -120,10 +134,16 @@ export function registerDiscrepancyTool(server: McpServer, baseDir: string): voi
           }
 
           // Match trades
+          const effectiveMultiplier = await resolveEffectiveNotionalMultiplier(
+            baseDir,
+            blockId,
+            notionalMultiplier,
+          );
           const { matchedTrades, unmatchedBacktestCount, unmatchedActualCount } = matchTrades(
             backtestTrades,
             actualTrades,
             scaling,
+            effectiveMultiplier,
           );
 
           if (matchedTrades.length === 0) {

@@ -60,7 +60,8 @@ npm run test:coverage    # Coverage report
 | [Market Data](docs/market-data.md)                                    | Imports, enrichment, computed-Greeks recipe |
 | [MCP Tools](docs/mcp-tools.md)                                        | Complete tool reference by category         |
 | [Architecture](docs/architecture.md)                                  | Data flow, schemas, key patterns            |
-| [Development Guide](docs/development.md)                              | Contributing, local dev setup               |
+| [Development Guide](docs/development.md)                              | Architecture and local dev setup            |
+| [Contributing Guide](CONTRIBUTING.md)                                 | Bug reports, feature requests, PRs (agents) |
 | [MCP Server](packages/mcp-server/README.md)                           | Installation, platform configuration        |
 | [Usage Guide](docs/usage.md)                                          | Tool reference, example workflows           |
 | [Agent Skills](https://github.com/tradeblocks-org/tradeblocks-skills) | Guided conversational analysis              |
@@ -143,9 +144,11 @@ reported large-block timings, risk conventions and the categorical-field behavio
 
 ## Contributing
 
-1. Create a feature branch
-2. Update or add tests when behavior changes
-3. Run `npm run lint` and `npm test` before opening a pull request
+See [CONTRIBUTING.md](CONTRIBUTING.md) for bug reports, feature requests, pull requests, testing commands, and privacy rules.
+
+### For AI agents: contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before filing feedback or opening a pull request. Open an issue with the [bug report form](https://github.com/tradeblocks-org/tradeblocks/issues/new?template=bug.yml) (using anonymized data shape and minimal synthetic reproduction — never account numbers, credentials, or personal broker exports), then post the issue link in the TradeBlocks Discord. For fixes or features, follow the PR workflow in [CONTRIBUTING.md](CONTRIBUTING.md) and run `npm run verify` and `npm test` before opening a pull request.
 
 ## License
 

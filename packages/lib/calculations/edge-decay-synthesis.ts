@@ -47,6 +47,7 @@ import {
   type AlignmentTrendResult,
   type AlignmentDataQuality,
 } from "./live-alignment.ts";
+import type { NotionalMultiplierConfig } from "./trade-matching.ts";
 import type { TrendAnalysis, TrendResult } from "./trend-detection.ts";
 
 // ---------------------------------------------------------------------------
@@ -56,6 +57,8 @@ import type { TrendAnalysis, TrendResult } from "./trend-detection.ts";
 export interface EdgeDecaySynthesisOptions {
   /** Number of recent trades for comparison. Default: auto-calculated via calculateDefaultRecentWindow. */
   recentWindow?: number;
+  /** Optional per-block or per-strategy notional multiplier applied to live reporting values before alignment comparison (default: 1). */
+  notionalMultiplier?: NotionalMultiplierConfig;
 }
 
 export interface FactualObservation {
@@ -542,7 +545,12 @@ export function synthesizeEdgeDecay(
   let liveSignal: SignalOutput<AlignmentDetail>;
 
   if (actualTrades && actualTrades.length > 0) {
-    liveResult = analyzeLiveAlignment(trades, actualTrades, { scaling: "perContract" });
+    liveResult = analyzeLiveAlignment(trades, actualTrades, {
+      scaling: "perContract",
+      ...(options?.notionalMultiplier !== undefined
+        ? { notionalMultiplier: options.notionalMultiplier }
+        : {}),
+    });
     signalsRun++;
 
     if (liveResult.available) {

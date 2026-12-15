@@ -127,8 +127,8 @@ describe("linearRegression", () => {
     expect(result.slope).toBeCloseTo(10, 6);
     expect(result.rSquared).toBeCloseTo(1.0, 6);
     expect(result.sampleSize).toBe(2);
-    // With n=2 and perfect fit, MSE=0 so p-value calculation gives 0
-    // (because stderr=0, tStat=0 when n=2 with perfect fit)
+    expect(result.pValue).toBe(1);
+    expect(result.thin).toBe(true);
   });
 
   test("negative slope for declining values", () => {
@@ -149,13 +149,74 @@ describe("linearRegression", () => {
     expect(result.sampleSize).toBe(7);
   });
 
+  test("uses Student's t (df = n - 2) for small-n reported example (n=9, t≈-2.86, df=7 => p≈0.0243)", () => {
+    // Constructed n=9 series with slope=-3.70, R^2≈0.5389, |t|=2.86 (df=7):
+    // Normal approximation erroneously gave p≈0.0042; Student's t(7) gives p≈0.0243.
+    const y = [28.3842, 7.9158, 12.6, 0.5158, 21.9684, -6.8842, -2.2, -14.2842, -1.2158];
+    const result = linearRegression(y)!;
+    expect(result).not.toBeNull();
+    expect(result.sampleSize).toBe(9);
+    expect(result.slope).toBeCloseTo(-3.7, 3);
+    expect(result.rSquared).toBeCloseTo(0.5389, 3);
+    expect(result.pValue).toBeCloseTo(0.0243, 3);
+    expect(result.pValue).toBeGreaterThan(0.02);
+  });
+
+  test("flags thin=true when n < 8 periods even with strong trend", () => {
+    const result = linearRegression([1.01, 1.99, 3.02, 3.98, 5.01, 5.99, 7.02])!;
+    expect(result.sampleSize).toBe(7);
+    expect(result.pValue).toBeLessThan(0.001);
+    expect(result.thin).toBe(true);
+  });
+
+  test("flags thin=true on leave-one-out significance flip (n >= 8)", () => {
+    // Full n=9: p≈0.0302 (<0.05); dropping most influential point (index 8, Cook's D≈1.50): p≈0.1231 (>0.05)
+    const y = [0.2, -0.4, 0.7, 0.0, 1.0, 0.3, 1.4, 0.6, 3.5];
+    const result = linearRegression(y)!;
+    expect(result.sampleSize).toBe(9);
+    expect(result.pValue).toBeLessThan(0.05);
+    expect(result.thin).toBe(true);
+  });
+
+  test("flags thin=true on leave-one-out slope sign flip (n >= 8)", () => {
+    // Full n=9 has positive slope (+0.20) driven by index 8; dropping index 8 flips slope to -0.15
+    const y = [1.0, 0.8, 0.6, 0.5, 0.3, 0.2, 0.1, -0.1, 5.0];
+    const result = linearRegression(y)!;
+    expect(result.sampleSize).toBe(9);
+    expect(result.slope).toBeGreaterThan(0);
+    expect(result.thin).toBe(true);
+  });
+
+  test("flags thin=false for robust trend with n >= 8 periods", () => {
+    const y = [1.0, 2.3, 2.8, 4.1, 4.9, 6.2, 6.8, 8.1, 8.9, 10.2];
+    const result = linearRegression(y)!;
+    expect(result.sampleSize).toBe(10);
+    expect(result.pValue).toBeLessThan(0.001);
+    expect(result.thin).toBe(false);
+  });
+
+  test("flags thin=false for perfectly collinear series with n >= 8", () => {
+    const result = linearRegression([1, 2, 3, 4, 5, 6, 7, 8])!;
+    expect(result.sampleSize).toBe(8);
+    expect(result.pValue).toBe(1);
+    expect(result.thin).toBe(false);
+  });
+
   test("does not contain interpretive labels", () => {
     const result = linearRegression([1, 2, 3, 4, 5])!;
     const keys = Object.keys(result);
     expect(keys).not.toContain("interpretation");
     expect(keys).not.toContain("confidence");
     expect(keys).toEqual(
-      expect.arrayContaining(["slope", "intercept", "rSquared", "pValue", "stderr", "sampleSize"]),
+      expect.arrayContaining([
+        "slope",
+        "intercept",
+        "rSquared",
+        "pValue",
+        "stderr",
+        "sampleSize",
+        "thin",
+      ]),
     );
   });
 });

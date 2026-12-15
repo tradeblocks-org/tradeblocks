@@ -6,11 +6,16 @@
 
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { loadBlock, loadReportingLog } from "../utils/block-loader.ts";
+import {
+  loadBlock,
+  loadReportingLog,
+  resolveEffectiveNotionalMultiplier,
+} from "../utils/block-loader.ts";
 import { resolveStartingCapital } from "../utils/starting-capital.ts";
 import { createToolOutput, formatPercent, formatCurrency } from "../utils/output-formatter.ts";
 import { filterByRealizationDateRange, filterDailyLogsByDateRange } from "./shared/filters.ts";
 import { capitalBasisSchema, resolveCapitalBasis } from "./shared/capital-basis.ts";
+import { notionalMultiplierInputSchema } from "./reports/slippage-helpers.ts";
 import type { Trade, ReportingTrade } from "@tradeblocks/lib";
 import {
   normalizeToOneLot,
@@ -19,6 +24,8 @@ import {
   truncateTimeToMinute,
   calculateScaledPl,
   applyStrategyFilter,
+  applyAccountFilter,
+  applyNotionalMultiplier,
   applyDateRangeFilter,
   getNetPl,
   buildRealizedEquityCurveByCloseDate as buildEquityCurve,
@@ -1099,6 +1106,11 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
           .describe(
             "Filter to specific strategy name (matches both backtest and actual by strategy)",
           ),
+        account: z
+          .string()
+          .optional()
+          .describe("Filter actual reporting trades to a specific Account (case-insensitive)"),
+        notionalMultiplier: notionalMultiplierInputSchema,
         scaling: z
           .enum(["raw", "perContract", "toReported"])
           .default("raw")
@@ -1133,16 +1145,18 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
           .default(2)
           .describe("Z-score threshold for outlier detection (default: 2 = ~95% confidence)"),
         groupBy: z
-          .enum(["none", "strategy", "date", "week", "month"])
+          .enum(["none", "strategy", "date", "week", "month", "account"])
           .default("none")
           .describe(
-            "Group results: 'none' (flat list), 'strategy', 'date' (daily), 'week', 'month'",
+            "Group results: 'none' (flat list), 'strategy', 'date' (daily), 'week', 'month', 'account' (by reporting log Account)",
           ),
       }),
     },
     async ({
       blockId,
       strategy,
+      account,
+      notionalMultiplier,
       scaling,
       dateRange,
       matchedOnly,
@@ -1171,13 +1185,22 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
           };
         }
 
-        // Apply strategy filter to both
+        // Apply strategy and account filters
         backtestTrades = applyStrategyFilter(backtestTrades, strategy);
         actualTrades = applyStrategyFilter(actualTrades, strategy);
+        actualTrades = applyAccountFilter(actualTrades, account);
 
         // Apply date range filter to both
         backtestTrades = applyDateRangeFilter(backtestTrades, dateRange);
         actualTrades = applyDateRangeFilter(actualTrades, dateRange);
+
+        // Apply opt-in notional multiplier to actual live values before comparison
+        const effectiveMultiplier = await resolveEffectiveNotionalMultiplier(
+          baseDir,
+          blockId,
+          notionalMultiplier,
+        );
+        actualTrades = applyNotionalMultiplier(actualTrades, effectiveMultiplier);
 
         if (backtestTrades.length === 0) {
           return {
@@ -1225,9 +1248,13 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
           dateStr: string,
           strategyName: string,
           groupByMode: typeof groupBy,
+          accountName?: string,
         ): string => {
           if (groupByMode === "strategy") {
             return strategyName;
+          }
+          if (groupByMode === "account") {
+            return accountName || "(unassigned)";
           }
           if (groupByMode === "date") {
             return dateStr;
@@ -1250,6 +1277,7 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
         interface DetailedComparison {
           date: string;
           strategy: string;
+          account?: string;
           timeOpened: string;
           matched: boolean;
           backtestPl: number;
@@ -1414,6 +1442,7 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
               comparisons.push({
                 date: dateKey,
                 strategy: btTrade.strategy,
+                ...(actualTrade.account ? { account: actualTrade.account } : {}),
                 timeOpened: timeKey,
                 matched: true,
                 backtestPl: btNetPl,
@@ -1482,6 +1511,7 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
               comparisons.push({
                 date: dateKey,
                 strategy: actualTrade.strategy,
+                ...(actualTrade.account ? { account: actualTrade.account } : {}),
                 timeOpened: timeKey,
                 matched: false,
                 backtestPl: 0,
@@ -1527,64 +1557,108 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
             backtestByDateStrategy.set(key, existing);
           });
 
-          actualTrades.forEach((trade) => {
-            const dateKey = formatDateKey(new Date(trade.dateOpened));
-            const key = `${dateKey}\t${trade.strategy}`;
-            const existing = actualByDateStrategy.get(key) || {
-              trades: [],
-              totalPl: 0,
-              contracts: 0,
-            };
-            existing.trades.push(trade);
-            existing.totalPl += trade.pl;
-            existing.contracts += trade.numContracts;
-            actualByDateStrategy.set(key, existing);
-          });
+          if (groupBy === "account") {
+            // Account-grouped summary mode: compare each (date, strategy, account) bucket
+            // against the matching (date, strategy) backtest bucket so multi-account rows
+            // on the same day do not collapse together.
+            const actualByDateStrategyAccount = new Map<
+              string,
+              {
+                dateKey: string;
+                strategyName: string;
+                accountName?: string;
+                trades: ReportingTrade[];
+                totalPl: number;
+                contracts: number;
+              }
+            >();
 
-          const processedActual = new Set<string>();
+            actualTrades.forEach((trade) => {
+              const dateKey = formatDateKey(new Date(trade.dateOpened));
+              const accountKey = trade.account ?? "";
+              const key = `${dateKey}\t${trade.strategy}\t${accountKey}`;
+              const existing = actualByDateStrategyAccount.get(key) || {
+                dateKey,
+                strategyName: trade.strategy,
+                accountName: trade.account,
+                trades: [],
+                totalPl: 0,
+                contracts: 0,
+              };
+              existing.trades.push(trade);
+              existing.totalPl += trade.pl;
+              existing.contracts += trade.numContracts;
+              actualByDateStrategyAccount.set(key, existing);
+            });
 
-          for (const [key, btData] of backtestByDateStrategy) {
-            const [dateKey, strategyName] = key.split("\t");
-            const actualData = actualByDateStrategy.get(key);
+            const matchedBacktestKeys = new Set<string>();
 
-            if (actualData) {
-              processedActual.add(key);
+            for (const [, actualData] of actualByDateStrategyAccount) {
+              const btKey = `${actualData.dateKey}\t${actualData.strategyName}`;
+              const btData = backtestByDateStrategy.get(btKey);
 
-              const { scaledBtPl, scaledActualPl } = calculateScaledPl(
-                btData.totalPl,
-                actualData.totalPl,
-                btData.contracts,
-                actualData.contracts,
-                scaling,
-              );
-              const scalingFactor =
-                scaling === "toReported" && btData.contracts > 0 && actualData.contracts > 0
-                  ? actualData.contracts / btData.contracts
-                  : 1;
+              if (btData) {
+                matchedBacktestKeys.add(btKey);
+                const { scaledBtPl, scaledActualPl } = calculateScaledPl(
+                  btData.totalPl,
+                  actualData.totalPl,
+                  btData.contracts,
+                  actualData.contracts,
+                  scaling,
+                );
+                const scalingFactor =
+                  scaling === "toReported" && btData.contracts > 0 && actualData.contracts > 0
+                    ? actualData.contracts / btData.contracts
+                    : 1;
+                const slippage = scaledActualPl - scaledBtPl;
+                const slippagePercent =
+                  scaledBtPl !== 0 ? (slippage / Math.abs(scaledBtPl)) * 100 : null;
 
-              const slippage = scaledActualPl - scaledBtPl;
-              const slippagePercent =
-                scaledBtPl !== 0 ? (slippage / Math.abs(scaledBtPl)) * 100 : null;
+                comparisons.push({
+                  date: actualData.dateKey,
+                  strategy: actualData.strategyName,
+                  ...(actualData.accountName ? { account: actualData.accountName } : {}),
+                  timeOpened: "",
+                  matched: true,
+                  backtestPl: btData.totalPl,
+                  actualPl: actualData.totalPl,
+                  scaledBacktestPl: scaledBtPl,
+                  slippage,
+                  slippagePercent,
+                  backtestContracts: btData.contracts,
+                  actualContracts: actualData.contracts,
+                  scalingFactor,
+                  backtestLegs: null,
+                  actualLegs: null,
+                  differences: [],
+                  isOutlier: false,
+                });
+              } else {
+                comparisons.push({
+                  date: actualData.dateKey,
+                  strategy: actualData.strategyName,
+                  ...(actualData.accountName ? { account: actualData.accountName } : {}),
+                  timeOpened: "",
+                  matched: false,
+                  backtestPl: 0,
+                  actualPl: actualData.totalPl,
+                  scaledBacktestPl: 0,
+                  slippage: 0,
+                  slippagePercent: null,
+                  backtestContracts: 0,
+                  actualContracts: actualData.contracts,
+                  scalingFactor: 0,
+                  backtestLegs: null,
+                  actualLegs: null,
+                  differences: [],
+                  isOutlier: false,
+                });
+              }
+            }
 
-              comparisons.push({
-                date: dateKey,
-                strategy: strategyName,
-                timeOpened: "",
-                matched: true,
-                backtestPl: btData.totalPl,
-                actualPl: actualData.totalPl,
-                scaledBacktestPl: scaledBtPl,
-                slippage,
-                slippagePercent,
-                backtestContracts: btData.contracts,
-                actualContracts: actualData.contracts,
-                scalingFactor,
-                backtestLegs: null, // Not available in summary mode (aggregated trades)
-                actualLegs: null,
-                differences: [],
-                isOutlier: false,
-              });
-            } else {
+            for (const [key, btData] of backtestByDateStrategy) {
+              if (matchedBacktestKeys.has(key)) continue;
+              const [dateKey, strategyName] = key.split("\t");
               comparisons.push({
                 date: dateKey,
                 strategy: strategyName,
@@ -1601,37 +1675,119 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
                 backtestContracts: btData.contracts,
                 actualContracts: 0,
                 scalingFactor: 0,
+                backtestLegs: null,
+                actualLegs: null,
+                differences: [],
+                isOutlier: false,
+              });
+            }
+          } else {
+            actualTrades.forEach((trade) => {
+              const dateKey = formatDateKey(new Date(trade.dateOpened));
+              const key = `${dateKey}\t${trade.strategy}`;
+              const existing = actualByDateStrategy.get(key) || {
+                trades: [],
+                totalPl: 0,
+                contracts: 0,
+              };
+              existing.trades.push(trade);
+              existing.totalPl += trade.pl;
+              existing.contracts += trade.numContracts;
+              actualByDateStrategy.set(key, existing);
+            });
+
+            const processedActual = new Set<string>();
+
+            for (const [key, btData] of backtestByDateStrategy) {
+              const [dateKey, strategyName] = key.split("\t");
+              const actualData = actualByDateStrategy.get(key);
+
+              if (actualData) {
+                processedActual.add(key);
+
+                const { scaledBtPl, scaledActualPl } = calculateScaledPl(
+                  btData.totalPl,
+                  actualData.totalPl,
+                  btData.contracts,
+                  actualData.contracts,
+                  scaling,
+                );
+                const scalingFactor =
+                  scaling === "toReported" && btData.contracts > 0 && actualData.contracts > 0
+                    ? actualData.contracts / btData.contracts
+                    : 1;
+
+                const slippage = scaledActualPl - scaledBtPl;
+                const slippagePercent =
+                  scaledBtPl !== 0 ? (slippage / Math.abs(scaledBtPl)) * 100 : null;
+
+                comparisons.push({
+                  date: dateKey,
+                  strategy: strategyName,
+                  timeOpened: "",
+                  matched: true,
+                  backtestPl: btData.totalPl,
+                  actualPl: actualData.totalPl,
+                  scaledBacktestPl: scaledBtPl,
+                  slippage,
+                  slippagePercent,
+                  backtestContracts: btData.contracts,
+                  actualContracts: actualData.contracts,
+                  scalingFactor,
+                  backtestLegs: null, // Not available in summary mode (aggregated trades)
+                  actualLegs: null,
+                  differences: [],
+                  isOutlier: false,
+                });
+              } else {
+                comparisons.push({
+                  date: dateKey,
+                  strategy: strategyName,
+                  timeOpened: "",
+                  matched: false,
+                  backtestPl: btData.totalPl,
+                  actualPl: 0,
+                  scaledBacktestPl:
+                    scaling === "perContract" && btData.contracts > 0
+                      ? btData.totalPl / btData.contracts
+                      : btData.totalPl,
+                  slippage: 0,
+                  slippagePercent: null,
+                  backtestContracts: btData.contracts,
+                  actualContracts: 0,
+                  scalingFactor: 0,
+                  backtestLegs: null, // Not available in summary mode
+                  actualLegs: null,
+                  differences: [],
+                  isOutlier: false,
+                });
+              }
+            }
+
+            // Add unmatched actual trades
+            for (const [key, actualData] of actualByDateStrategy) {
+              if (processedActual.has(key)) continue;
+
+              const [dateKey, strategyName] = key.split("\t");
+              comparisons.push({
+                date: dateKey,
+                strategy: strategyName,
+                timeOpened: "",
+                matched: false,
+                backtestPl: 0,
+                actualPl: actualData.totalPl,
+                scaledBacktestPl: 0,
+                slippage: 0,
+                slippagePercent: null,
+                backtestContracts: 0,
+                actualContracts: actualData.contracts,
+                scalingFactor: 0,
                 backtestLegs: null, // Not available in summary mode
                 actualLegs: null,
                 differences: [],
                 isOutlier: false,
               });
             }
-          }
-
-          // Add unmatched actual trades
-          for (const [key, actualData] of actualByDateStrategy) {
-            if (processedActual.has(key)) continue;
-
-            const [dateKey, strategyName] = key.split("\t");
-            comparisons.push({
-              date: dateKey,
-              strategy: strategyName,
-              timeOpened: "",
-              matched: false,
-              backtestPl: 0,
-              actualPl: actualData.totalPl,
-              scaledBacktestPl: 0,
-              slippage: 0,
-              slippagePercent: null,
-              backtestContracts: 0,
-              actualContracts: actualData.contracts,
-              scalingFactor: 0,
-              backtestLegs: null, // Not available in summary mode
-              actualLegs: null,
-              differences: [],
-              isOutlier: false,
-            });
           }
         }
 
@@ -1760,7 +1916,12 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
         if (groupBy !== "none") {
           const groupMap = new Map<string, DetailedComparison[]>();
           for (const comparison of outputComparisons) {
-            const gKey = getGroupKey(comparison.date, comparison.strategy, groupBy);
+            const gKey = getGroupKey(
+              comparison.date,
+              comparison.strategy,
+              groupBy,
+              comparison.account,
+            );
             const existing = groupMap.get(gKey) || [];
             existing.push(comparison);
             groupMap.set(gKey, existing);
@@ -1824,6 +1985,12 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
         // Brief summary for user display
         const filters: string[] = [];
         if (strategy) filters.push(`strategy=${strategy}`);
+        if (account) filters.push(`account=${account}`);
+        if (effectiveMultiplier !== undefined) {
+          filters.push(
+            `multiplier=${typeof effectiveMultiplier === "number" ? effectiveMultiplier : "per-strategy"}`,
+          );
+        }
         if (dateRange?.from || dateRange?.to) {
           filters.push(`date=${dateRange.from ?? "start"} to ${dateRange.to ?? "end"}`);
         }
@@ -1846,6 +2013,8 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
         const structuredData = {
           blockId,
           strategy: strategy ?? null,
+          ...(account ? { account } : {}),
+          ...(effectiveMultiplier !== undefined ? { notionalMultiplier: effectiveMultiplier } : {}),
           scalingMode: scaling,
           dateRange: dateRange ?? null,
           autoFilterApplied,
