@@ -1,8 +1,9 @@
 /**
- * Statistical utility functions for copula analysis
+ * Statistical utility functions for copula analysis and hypothesis testing
  *
  * Provides:
  * - Normal CDF and quantile (inverse CDF) functions
+ * - Student's t CDF via the regularized incomplete beta function
  * - Probability Integral Transform (PIT) for copula estimation
  */
 
@@ -37,6 +38,125 @@ function erf(x: number): number {
  */
 export function normalCDF(x: number): number {
   return 0.5 * (1 + erf(x / Math.SQRT2));
+}
+
+/**
+ * Natural logarithm of the Gamma function ln(Gamma(z)) for z > 0.
+ * Uses the Lanczos approximation (g = 7, n = 9) with reflection for z < 0.5.
+ */
+function logGamma(z: number): number {
+  const coefficients = [
+    0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313,
+    -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6,
+    1.5056327351493116e-7,
+  ];
+
+  if (z < 0.5) {
+    return Math.log(Math.PI / Math.sin(Math.PI * z)) - logGamma(1 - z);
+  }
+
+  const shifted = z - 1;
+  let sum = coefficients[0];
+  for (let i = 1; i < coefficients.length; i++) {
+    sum += coefficients[i] / (shifted + i);
+  }
+
+  const t = shifted + 7.5;
+  return 0.5 * Math.log(2 * Math.PI) + (shifted + 0.5) * Math.log(t) - t + Math.log(sum);
+}
+
+/**
+ * Continued fraction evaluation for the regularized incomplete beta function I_x(a, b)
+ * using Lentz's modified algorithm (Numerical Recipes section 6.4).
+ */
+function incompleteBetaContinuedFraction(a: number, b: number, x: number): number {
+  const maxIterations = 200;
+  const eps = 3e-12;
+  const fpMin = 1e-300;
+
+  const qab = a + b;
+  const qap = a + 1;
+  const qam = a - 1;
+
+  let c = 1;
+  let d = 1 - (qab * x) / qap;
+  if (Math.abs(d) < fpMin) d = fpMin;
+  d = 1 / d;
+  let h = d;
+
+  for (let m = 1; m <= maxIterations; m++) {
+    const m2 = 2 * m;
+
+    // Even step
+    let aa = (m * (b - m) * x) / ((qam + m2) * (a + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < fpMin) d = fpMin;
+    c = 1 + aa / c;
+    if (Math.abs(c) < fpMin) c = fpMin;
+    d = 1 / d;
+    h *= d * c;
+
+    // Odd step
+    aa = -((a + m) * (qab + m) * x) / ((a + m2) * (qap + m2));
+    d = 1 + aa * d;
+    if (Math.abs(d) < fpMin) d = fpMin;
+    c = 1 + aa / c;
+    if (Math.abs(c) < fpMin) c = fpMin;
+    d = 1 / d;
+    const delta = d * c;
+    h *= delta;
+
+    if (Math.abs(delta - 1) < eps) {
+      break;
+    }
+  }
+
+  return h;
+}
+
+/**
+ * Regularized incomplete beta function I_x(a, b) for x in [0, 1], a > 0, b > 0.
+ */
+function regularizedIncompleteBeta(x: number, a: number, b: number): number {
+  if (x <= 0) return 0;
+  if (x >= 1) return 1;
+
+  const logFront =
+    logGamma(a + b) - logGamma(a) - logGamma(b) + a * Math.log(x) + b * Math.log(1 - x);
+  const front = Math.exp(logFront);
+
+  // Use symmetry relation when x > (a + 1) / (a + b + 2) for rapid convergence
+  if (x < (a + 1) / (a + b + 2)) {
+    return (front * incompleteBetaContinuedFraction(a, b, x)) / a;
+  }
+  return 1 - (front * incompleteBetaContinuedFraction(b, a, 1 - x)) / b;
+}
+
+/**
+ * Student's t cumulative distribution function (CDF)
+ * F(t; df) = P(T <= t) where T ~ t(df)
+ *
+ * Computed via the regularized incomplete beta function:
+ * P(|T| >= |t|) = I_{df / (df + t^2)}(df / 2, 1 / 2)
+ *
+ * @param t - The t-statistic to evaluate
+ * @param df - Degrees of freedom (must be > 0 and finite)
+ * @returns Probability P(T <= t) in range [0, 1]
+ * @throws RangeError if df is not a positive finite number
+ */
+export function studentTCDF(t: number, df: number): number {
+  if (!Number.isFinite(df) || df <= 0) {
+    throw new RangeError(`studentTCDF: df must be a positive finite number, got ${df}`);
+  }
+  if (Number.isNaN(t)) return NaN;
+  if (t === Infinity) return 1;
+  if (t === -Infinity) return 0;
+  if (t === 0) return 0.5;
+
+  const x = df / (df + t * t);
+  const halfTail = 0.5 * regularizedIncompleteBeta(x, df / 2, 0.5);
+  const cdf = t > 0 ? 1 - halfTail : halfTail;
+  return Math.min(1, Math.max(0, cdf));
 }
 
 /**

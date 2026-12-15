@@ -1,4 +1,4 @@
-// Generate bounded snapshots for the resident, MCP package, and Node market tools
+// Generate bounded snapshots for external JSON consumers, the MCP package, and Node market tools
 // from the library's single XNYS calendar authority.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -13,7 +13,7 @@ import {
 
 const destination = process.argv[2];
 if (!destination)
-  throw new Error("Usage: node tools/generate-replay-calendar.mjs <resident-json-path>");
+  throw new Error("Usage: node tools/generate-replay-calendar.mjs <output-json-path>");
 const early_close_dates = enumerateXnysSessions(
   XNYS_SESSION_CALENDAR_SUPPORTED_FROM,
   XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH,

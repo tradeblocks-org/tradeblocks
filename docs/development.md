@@ -1091,37 +1091,9 @@ npm test
 
 For MCP server development details, see [packages/mcp-server/README.md](../packages/mcp-server/README.md).
 
-### Worf status and Dependabot auto-merge
+### Pull Requests and Review
 
-The `master` branch requires `Worf` alongside CI. The Dependabot workflow arms
-auto-merge only when a minor or patch PR targeting `master` opens. A push or
-reopen does not re-arm it. If auto-merge was turned off, a maintainer must
-explicitly release the hold; a fresh Worf PASS does not release the hold itself.
-
-The normal verdict relay posts the typed verdict on the PR and publishes its
-`Worf` status on the reviewed commit in the same step. The status links back
-to the verdict comment.
-
-**Manual fallback only:** If the relay could not publish the status, use the
-latest trusted typed verdict already posted on the PR. Verify that it names
-this repository, the PR number, and the **full current PR head SHA**. Do not
-replay an older verdict or carry it to a new SHA, even for an unchanged diff.
-Then publish its projection from the base repository:
-
-```bash
-gh api -X POST "repos/tradeblocks-org/tradeblocks/statuses/$REVIEWED_HEAD" \
-  -f context=Worf -f state="$STATE" -f target_url="$VERDICT_COMMENT_URL"
-```
-
-Use `success` for PASS or PASS + ADVISORIES, and `failure` for BLOCK or
-INCOMPLETE (including when revoking a prior pass on that SHA). Use the SHA
-from the verdict itself, never one looked up after the review. Check that
-GitHub shows the status on the expected head. A new head needs a new verdict.
-
-This status enforces sequencing, not reviewer identity: GitHub accepts the
-status from repository status writers and scopes it to the commit, not the PR.
-It does not replace independent review, the posted verdict, or the maintainer's
-pre-merge checks. Do not use admin bypass to skip Worf or CI.
+Changes targeting `master` are reviewed and must pass CI checks before merge.
 
 ## Implementation Conventions
 

@@ -1,6 +1,7 @@
 import {
   normalCDF,
   normalQuantile,
+  studentTCDF,
   ranksToUniform,
   getRanks,
   probabilityIntegralTransform,
@@ -35,6 +36,63 @@ describe("Statistical Utilities", () => {
 
     it("should return values very close to 1 for large positive x", () => {
       expect(normalCDF(4)).toBeGreaterThan(0.9999);
+    });
+  });
+
+  describe("studentTCDF", () => {
+    it("should return 0.5 at t=0 for any valid df", () => {
+      expect(studentTCDF(0, 1)).toBeCloseTo(0.5, 10);
+      expect(studentTCDF(0, 7)).toBeCloseTo(0.5, 10);
+      expect(studentTCDF(0, 100)).toBeCloseTo(0.5, 10);
+    });
+
+    it("should match exact closed-form values for df=1 (Cauchy) and df=2", () => {
+      // df = 1: F(t) = 0.5 + atan(t) / pi
+      expect(studentTCDF(1, 1)).toBeCloseTo(0.75, 10);
+      expect(studentTCDF(-1, 1)).toBeCloseTo(0.25, 10);
+      // df = 2: F(t) = 0.5 + t / (2 * sqrt(t^2 + 2))
+      expect(studentTCDF(2, 2)).toBeCloseTo(0.5 + 2 / (2 * Math.sqrt(6)), 10);
+    });
+
+    it("should match reported tradeblocks#674 example (t=2.86, df=7 => two-tailed p≈0.0243)", () => {
+      const cdf = studentTCDF(2.86, 7);
+      expect(cdf).toBeCloseTo(0.9878312, 6);
+      const twoTailedP = 2 * studentTCDF(-2.86, 7);
+      expect(twoTailedP).toBeCloseTo(0.0243376, 6);
+    });
+
+    it("should match standard two-tailed alpha=0.05 critical values", () => {
+      expect(2 * studentTCDF(-4.302653, 2)).toBeCloseTo(0.05, 5);
+      expect(2 * studentTCDF(-3.182446, 3)).toBeCloseTo(0.05, 5);
+      expect(2 * studentTCDF(-2.364624, 7)).toBeCloseTo(0.05, 5);
+    });
+
+    it("should satisfy symmetry F(-t, df) + F(t, df) = 1", () => {
+      for (const df of [1, 3, 7, 25]) {
+        for (const t of [0.5, 1.5, 3.2]) {
+          expect(studentTCDF(-t, df) + studentTCDF(t, df)).toBeCloseTo(1, 10);
+        }
+      }
+    });
+
+    it("should converge to normalCDF for large df", () => {
+      expect(studentTCDF(1.96, 1000)).toBeCloseTo(normalCDF(1.96), 3);
+      expect(studentTCDF(-2.5, 5000)).toBeCloseTo(normalCDF(-2.5), 3);
+    });
+
+    it("should handle extreme and non-finite t values cleanly", () => {
+      expect(studentTCDF(Infinity, 5)).toBe(1);
+      expect(studentTCDF(-Infinity, 5)).toBe(0);
+      expect(studentTCDF(1e200, 5)).toBe(1);
+      expect(studentTCDF(-1e200, 5)).toBe(0);
+      expect(Number.isNaN(studentTCDF(NaN, 5))).toBe(true);
+    });
+
+    it("should throw RangeError for non-positive or non-finite df", () => {
+      expect(() => studentTCDF(1, 0)).toThrow(RangeError);
+      expect(() => studentTCDF(1, -3)).toThrow(RangeError);
+      expect(() => studentTCDF(1, NaN)).toThrow(RangeError);
+      expect(() => studentTCDF(1, Infinity)).toThrow(RangeError);
     });
   });
 

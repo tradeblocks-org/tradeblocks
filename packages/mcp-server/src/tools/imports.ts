@@ -13,6 +13,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { PlBasis } from "@tradeblocks/lib";
 import { importCsv } from "../utils/block-loader.ts";
 import { createToolOutput } from "../utils/output-formatter.ts";
+import { notionalMultiplierInputSchema } from "./reports/slippage-helpers.ts";
 
 /**
  * Common directories where users might have CSV files
@@ -121,9 +122,18 @@ export function registerImportTools(server: McpServer, baseDir: string): void {
             "Additional directories to search if csvPath is just a filename. " +
               "Defaults to ~/Downloads, ~/Desktop, ~/Documents",
           ),
+        notionalMultiplier: notionalMultiplierInputSchema,
       }),
     },
-    async ({ csvPath, dailyLogPath, blockName, csvType, plBasis, searchPaths }) => {
+    async ({
+      csvPath,
+      dailyLogPath,
+      blockName,
+      csvType,
+      plBasis,
+      searchPaths,
+      notionalMultiplier,
+    }) => {
       try {
         if (dailyLogPath && csvType && csvType !== "tradelog") {
           throw new Error(
@@ -146,6 +156,7 @@ export function registerImportTools(server: McpServer, baseDir: string): void {
           blockName,
           csvType,
           plBasis,
+          notionalMultiplier,
         });
 
         const summary = `Imported ${result.recordCount} ${result.csvType} records to block "${result.blockId}"${result.dailyLog ? ` with ${result.dailyLog.recordCount} daily log records` : ""}`;
@@ -160,6 +171,10 @@ export function registerImportTools(server: McpServer, baseDir: string): void {
           recordCount: result.recordCount,
           dateRange: result.dateRange,
           strategies: result.strategies,
+          ...(result.accounts ? { accounts: result.accounts } : {}),
+          ...(result.notionalMultiplier !== undefined
+            ? { notionalMultiplier: result.notionalMultiplier }
+            : {}),
           blockPath: result.blockPath,
           ...(result.dailyLog ? { dailyLog: result.dailyLog } : {}),
           nextSteps: [
