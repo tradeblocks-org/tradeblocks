@@ -173,6 +173,14 @@ describe("comparison", () => {
     expect((await check()).staleValues).toBe(stale.staleValues);
   });
 
+  it("checks a session older than the trading calendar", async () => {
+    await withStores((stores) => writeDay(stores, "QQQ", "2021-12-20", 480));
+    const report = await check("--tickers", "QQQ");
+    expect(report.status).toBe("stale");
+    expect(report.groups.QQQ.first).toBe("2021-12-20");
+    expect(report.contextChecked).toBe(false);
+  });
+
   it("keeps a provenance record true to the file it replaces", async () => {
     const market = join(root, "data", "market");
     const identity = { dataset: "enriched", partition: { ticker: "QQQ", date: DATES[30] } };

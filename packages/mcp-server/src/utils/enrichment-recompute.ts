@@ -121,8 +121,14 @@ export interface AffectedSessions {
   last: string;
 }
 
-/** Daily OHLC before a write. A ticker with nothing canonical stored has none. */
-export async function snapshotBeforeWrite(
+/** Changed sessions of one operation, by ticker. */
+export type AffectedByTicker = Map<string, AffectedSessions>;
+
+/**
+ * Daily OHLC around a write. Dates the store does not read as sessions, such as
+ * a file on a market holiday, count as absent instead of failing the write.
+ */
+export async function snapshotStoredOhlc(
   stores: MarketStores,
   ticker: string,
   from: string,

@@ -113,15 +113,12 @@ const sha256 = async (file) =>
     .update(await readFile(file))
     .digest("hex");
 
-/** Trading sessions with a file. Files on market holidays are not sessions and are skipped. */
-function sessionFiles(mod, dir) {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
-    .filter((name) => name.startsWith("date=") && existsSync(join(dir, name, "data.parquet")))
-    .map((name) => name.slice("date=".length))
-    .filter((date) => mod.isXnysSessionDate(date))
-    .sort();
-}
+/**
+ * Trading sessions with a file, by the store's own rule: files on market holidays
+ * are not sessions, and dates outside the calendar's years are kept.
+ */
+const sessionFiles = (mod, dir) =>
+  mod.listXnysSessionPartitionValues(dir, "0000-01-01", "9999-12-31");
 
 async function readGroup(mod, conn, market, group) {
   const dates = sessionFiles(mod, groupDir(market, group));
@@ -160,7 +157,7 @@ async function compareAll(ctx) {
     schemaVersion: 1,
     status: "match",
     generatedAt: new Date().toISOString(),
-    lookbackDays: mod.ENRICHMENT_LOOKBACK_CALENDAR_DAYS,
+    contextChecked: groups.includes(CONTEXT),
     comparedValues: 0,
     staleValues: 0,
     staleSessions: 0,
@@ -361,7 +358,10 @@ export function describe(report) {
     `  ${group}: ${r.values} value(s) on ${r.sessions} session(s), ${r.first} to ${r.last}`;
   return [
     `${report.staleValues} stale value(s) in ${report.staleSessions} file(s); ` +
-      `${report.comparedValues} compared, ${report.lookbackDays} days of history`,
+      `${report.comparedValues} compared`,
+    ...(report.contextChecked
+      ? []
+      : [`context not checked: it needs ${CONTEXT_INPUTS.join(", ")} in the ticker list`]),
     ...Object.entries(report.groups).map(line),
     ...(Object.keys(report.known).length > 0 ? ["known, not repaired (unadjusted split):"] : []),
     ...Object.entries(report.known).map(line),

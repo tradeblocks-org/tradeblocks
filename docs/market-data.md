@@ -822,8 +822,10 @@ starts at date D therefore reads OHLCV from 600 calendar days before D
 Downloads (`fetch_bars`, `refresh_market_data` and
 `tools/refresh-market-data.mjs`) compare the day's OHLC before and after the
 write. When a stored day changed or a missing one was filled in, every later
-session that reads it is recomputed in the same run. A refresh with
-`--provenance` publishes only its own session, so run the check below after one.
+session that reads it is recomputed in the same run. Three cases do not do this,
+so run the check below after them: a refresh with `--provenance`, which publishes
+only its own session; `import_flat_file`, which writes bars and never enriches;
+and a run that was killed or reported a recompute error.
 
 `node tools/enrichment-check.mjs` rebuilds the indicators from the stored prices
 in a temporary folder and lists every stored value that no longer matches (exit 0

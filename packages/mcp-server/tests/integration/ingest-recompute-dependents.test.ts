@@ -56,6 +56,7 @@ describe.each([
   let prices: Map<string, BarRow>;
   let computed: string[];
   let contexts: string[];
+  let duringContext: (() => Promise<void>) | null;
 
   const key = (ticker: string, date: string) => `${ticker} ${date}`;
   const setClose = (ticker: string, date: string, close: number) =>
@@ -84,6 +85,7 @@ describe.each([
     // The canonical store is frozen, so record its calls from a wrapper.
     computed = [];
     contexts = [];
+    duringContext = null;
     const { enriched } = stores;
     const recording = {
       compute: async (ticker: string, from: string, to: string) => {
@@ -92,6 +94,7 @@ describe.each([
       },
       computeContext: async (from: string, to: string) => {
         contexts.push(`${from}..${to}`);
+        await duringContext?.();
         await enriched.computeContext(from, to);
       },
     };
@@ -170,6 +173,43 @@ describe.each([
     ).rejects.toThrow("chain unavailable");
     expect(Number((await row(NEXT, "VIX")).Prior_Close)).toBe(55);
     expect(contexts).toEqual([`${CHANGED}..${TO}`]);
+  });
+
+  it("keeps the change of a call that starts while another recomputes", async () => {
+    // The first call is recomputing when the second one writes, on one ingestor.
+    let second: Promise<unknown> | null = null;
+    duringContext = async () => {
+      duringContext = null;
+      setClose("VIX", CHANGED, 55);
+      second = ingestor.ingestBars({ tickers: ["VIX"], from: CHANGED, to: CHANGED });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    };
+    setClose("SPX", CHANGED, 6400);
+    await ingestor.ingestBars({ tickers: ["SPX"], from: CHANGED, to: CHANGED });
+    await second;
+    expect(Number((await row(NEXT)).Prior_Close)).toBe(6400);
+    expect(Number((await row(NEXT, "VIX")).Prior_Close)).toBe(55);
+  });
+
+  it("leaves nothing stale after overlapping calls for one ticker", async () => {
+    const days = ["2026-03-10", CHANGED, "2026-01-21"];
+    for (const [i, day] of days.entries()) setClose("SPX", day, 6400 + i * 50);
+    await Promise.all(
+      days.map((day) => ingestor.ingestBars({ tickers: ["SPX"], from: day, to: day })),
+    );
+    const after = await rows();
+    await stores.enriched.compute("SPX", FROM, TO);
+    expect(after).toEqual(await rows());
+  });
+
+  it("reports both errors when the recompute fails too", async () => {
+    duringContext = async () => {
+      throw new Error("disk full");
+    };
+    setClose("VIX", CHANGED, 55);
+    await expect(
+      ingestor.refresh({ asOf: CHANGED, spotTickers: ["VIX"], chainUnderlyings: ["SPX"] }),
+    ).rejects.toThrow(/chain unavailable; later sessions were not recomputed: disk full/);
   });
 
   it("does nothing when the caller skips enrichment", async () => {

@@ -33,9 +33,8 @@ import {
 import {
   affectedSessions,
   recomputeDependents,
-  snapshotBeforeWrite,
-  snapshotDailyOhlc,
-  type AffectedSessions,
+  snapshotStoredOhlc,
+  type AffectedByTicker,
   type RecomputedRange,
 } from "../../utils/enrichment-recompute.ts";
 
@@ -179,19 +178,19 @@ function unsupportedProviderResult(
 
 export class MarketIngestor {
   private readonly deps: MarketIngestorDeps;
-  /** Sessions whose daily bar changed and whose later sessions are not yet recomputed. */
-  private readonly affected = new Map<string, AffectedSessions>();
-  private deferrals = 0;
+  /** Changed sessions of a run that recomputes once at its end; see deferRecompute(). */
+  private deferred: AffectedByTicker | null = null;
+  private lastSection: Promise<unknown> = Promise.resolve();
   constructor(deps: MarketIngestorDeps) {
     this.deps = deps;
   }
 
   /**
    * Hold back the recompute of later sessions until recomputeDeferred(), so a
-   * run over many days does it once. Calls nest; the outermost one recomputes.
+   * run over many days does it once.
    */
   deferRecompute(): void {
-    this.deferrals += 1;
+    this.deferred ??= new Map();
   }
 
   /**
@@ -200,32 +199,104 @@ export class MarketIngestor {
    * already written still changed.
    */
   async recomputeDeferred(): Promise<RecomputedRange[]> {
-    if (this.deferrals > 0) this.deferrals -= 1;
-    if (this.deferrals > 0 || this.affected.size === 0) return [];
-    const ranges = await recomputeDependents(this.deps.stores, this.affected);
-    this.affected.clear();
-    return ranges;
-  }
-
-  private noteAffected(ticker: string, sessions: AffectedSessions | null): void {
-    if (!sessions) return;
-    const known = this.affected.get(ticker);
-    this.affected.set(ticker, {
-      first: known && known.first < sessions.first ? known.first : sessions.first,
-      last: known && known.last > sessions.last ? known.last : sessions.last,
-    });
-  }
-
-  async ingestBars(opts: IngestBarsOptions): Promise<IngestResult> {
-    this.deferRecompute();
+    const affected = this.deferred;
+    if (!affected) return [];
+    this.deferred = null;
     try {
-      return await this.writeBarsAndEnrich(opts);
-    } finally {
-      await this.recomputeDeferred();
+      return await this.recompute(affected);
+    } catch (error) {
+      this.deferred ??= affected;
+      throw error;
     }
   }
 
-  private async writeBarsAndEnrich(opts: IngestBarsOptions): Promise<IngestResult> {
+  /**
+   * Run one write or recompute at a time. One server shares this ingestor, and
+   * a recompute that read prices before another call replaced them could
+   * otherwise publish after that call's own recompute.
+   */
+  private exclusive<T>(section: () => Promise<T>): Promise<T> {
+    const run = this.lastSection.then(section);
+    this.lastSection = run.catch(() => undefined);
+    return run;
+  }
+
+  private recompute(affected: AffectedByTicker): Promise<RecomputedRange[]> {
+    if (affected.size === 0) return Promise.resolve([]);
+    return this.exclusive(() => recomputeDependents(this.deps.stores, affected));
+  }
+
+  /**
+   * Run an operation that may change daily bars, then recompute the sessions
+   * that depend on them, also when it failed part-way. Each operation keeps its
+   * own list, so overlapping calls cannot drop each other's.
+   */
+  private async withRecompute<T>(
+    operation: (affected: AffectedByTicker) => Promise<T>,
+  ): Promise<T> {
+    const affected: AffectedByTicker = this.deferred ?? new Map();
+    // A deferred run settles its own list, unless it already did so meanwhile.
+    const settle = async () => {
+      if (affected !== this.deferred) await this.recompute(affected);
+    };
+    let result: T;
+    try {
+      result = await operation(affected);
+    } catch (error) {
+      try {
+        await settle();
+      } catch (recomputeError) {
+        throw new AggregateError(
+          [error, recomputeError],
+          `${providerErrorMessage(error)}; later sessions were not recomputed: ` +
+            providerErrorMessage(recomputeError),
+        );
+      }
+      throw error;
+    }
+    await settle();
+    return result;
+  }
+
+  /** Write one ticker's bars and note the sessions they change. */
+  private writeSpot<T>(
+    affected: AffectedByTicker | null,
+    ticker: string,
+    first: string,
+    last: string,
+    write: () => Promise<T>,
+  ): Promise<T> {
+    return this.exclusive(async () => {
+      if (!affected) return write();
+      const { stores } = this.deps;
+      const before = await snapshotStoredOhlc(stores, ticker, first, last);
+      try {
+        return await write();
+      } finally {
+        // Also after a failed write: the dates before it did change.
+        const changed = affectedSessions(
+          before,
+          await snapshotStoredOhlc(stores, ticker, first, last),
+        );
+        const known = affected.get(ticker);
+        if (changed) {
+          affected.set(ticker, {
+            first: known && known.first < changed.first ? known.first : changed.first,
+            last: known && known.last > changed.last ? known.last : changed.last,
+          });
+        }
+      }
+    });
+  }
+
+  ingestBars(opts: IngestBarsOptions): Promise<IngestResult> {
+    return this.withRecompute((affected) => this.writeBarsAndEnrich(opts, affected));
+  }
+
+  private async writeBarsAndEnrich(
+    opts: IngestBarsOptions,
+    affected: AffectedByTicker,
+  ): Promise<IngestResult> {
     const provider = this.resolveProvider(opts.provider);
     const timespan = opts.timespan ?? "1d";
 
@@ -274,25 +345,20 @@ export class MarketIngestor {
 
       const byDate = this.groupBarsByDate(bars);
       const written = [...byDate.keys()].sort();
-      const first = written[0];
-      const last = written[written.length - 1];
-      const before = opts.skipEnrichment
-        ? null
-        : await snapshotBeforeWrite(this.deps.stores, normalizedTicker, first, last);
-      try {
-        for (const [date, dayBars] of byDate) {
-          await this.deps.stores.spot.writeBars(normalizedTicker, date, dayBars);
-          totalRows += dayBars.length;
-          if (!minDate || date < minDate) minDate = date;
-          if (!maxDate || date > maxDate) maxDate = date;
-        }
-      } finally {
-        // Also after a failed write: the dates before it did change.
-        if (before) {
-          const after = await snapshotDailyOhlc(this.deps.stores, normalizedTicker, first, last);
-          this.noteAffected(normalizedTicker, affectedSessions(before, after));
-        }
-      }
+      await this.writeSpot(
+        opts.skipEnrichment ? null : affected,
+        normalizedTicker,
+        written[0],
+        written[written.length - 1],
+        async () => {
+          for (const [date, dayBars] of byDate) {
+            await this.deps.stores.spot.writeBars(normalizedTicker, date, dayBars);
+            totalRows += dayBars.length;
+            if (!minDate || date < minDate) minDate = date;
+            if (!maxDate || date > maxDate) maxDate = date;
+          }
+        },
+      );
     }
 
     const enrichment =
@@ -360,7 +426,7 @@ export class MarketIngestor {
     to: string,
   ): Promise<{ from: string; to: string }> {
     for (const ticker of tickers) {
-      await this.deps.stores.enriched.compute(ticker.toUpperCase(), from, to);
+      await this.exclusive(() => this.deps.stores.enriched.compute(ticker.toUpperCase(), from, to));
     }
     return { from, to };
   }
@@ -1401,7 +1467,7 @@ export class MarketIngestor {
 
   async computeVixContext(opts: ComputeVixContextOptions): Promise<IngestResult> {
     // Pure read-from-cache + compute + write. No provider call.
-    await this.deps.stores.enriched.computeContext(opts.from, opts.to);
+    await this.exclusive(() => this.deps.stores.enriched.computeContext(opts.from, opts.to));
     return {
       status: "ok",
       rowsWritten: 0,
@@ -1409,16 +1475,14 @@ export class MarketIngestor {
     };
   }
 
-  async refresh(opts: RefreshOptions): Promise<RefreshResult> {
-    this.deferRecompute();
-    try {
-      return await this.refreshSession(opts);
-    } finally {
-      await this.recomputeDeferred();
-    }
+  refresh(opts: RefreshOptions): Promise<RefreshResult> {
+    return this.withRecompute((affected) => this.refreshSession(opts, affected));
   }
 
-  private async refreshSession(opts: RefreshOptions): Promise<RefreshResult> {
+  private async refreshSession(
+    opts: RefreshOptions,
+    affected: AffectedByTicker,
+  ): Promise<RefreshResult> {
     if (opts.provenance) {
       return runCanonicalProvenanceRefresh(this, this.deps, {
         ...opts,
@@ -1451,13 +1515,16 @@ export class MarketIngestor {
     // coverage_gap guard for the whole partition.
     const spotResults: IngestResult[] = [];
     for (const ticker of opts.spotTickers) {
-      const rawResult = await this.ingestBars({
-        tickers: [ticker],
-        from: opts.asOf,
-        to: opts.asOf,
-        timespan: "1m",
-        provider: opts.provider,
-      });
+      const rawResult = await this.writeBarsAndEnrich(
+        {
+          tickers: [ticker],
+          from: opts.asOf,
+          to: opts.asOf,
+          timespan: "1m",
+          provider: opts.provider,
+        },
+        affected,
+      );
       const fallbackResult = await this.applyCoverageFallback("spot", ticker, opts.asOf, rawResult);
       const result = await this.enforceSpotRefreshCompleteness(ticker, opts.asOf, fallbackResult);
       spotResults.push(result);
