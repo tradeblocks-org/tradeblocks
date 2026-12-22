@@ -1602,9 +1602,10 @@ describe("open-interest contract families", () => {
       }
       await write("option_oi_daily/underlying=SPX/date=2026-06-17", tickers("SPXW", "SPX"));
       await write("option_oi_daily/underlying=SPX/date=2026-06-18", tickers("SPXW"));
-      const collect = (argv) =>
+      const collect = (argv, to = "2026-06-22") =>
         collectCoverage({
-          args: parseCoverageArgs(["--from", "2026-06-17", "--to", "2026-06-22", ...argv]),
+          args: parseCoverageArgs(["--from", "2026-06-17", "--to", to, ...argv]),
+          isSession,
           env: {
             TRADEBLOCKS_DATA_ROOT: root,
             TRADEBLOCKS_SPOT_TICKERS: "SPX",
@@ -1621,6 +1622,15 @@ describe("open-interest contract families", () => {
         incompleteSessions: [{ date: "2026-06-18", missing: { SPX: ["SPX"] } }],
         pending: [{ date: "2026-06-22", underlying: "SPX" }],
       });
+      // A window that runs past yesterday still yields a valid report: the sessions
+      // that have not published yet are all pending.
+      const ahead = await collect(["--oi-roots", "SPXW SPX"], "2026-06-24");
+      expect(ahead.openInterest.incompleteSessions).toEqual(report.openInterest.incompleteSessions);
+      expect(ahead.openInterest.pending.map((entry) => entry.date)).toEqual([
+        "2026-06-22",
+        "2026-06-23",
+        "2026-06-24",
+      ]);
       // Without the root list the report is exactly what it was before.
       const plain = await collect([]);
       expect(plain.status).toBe("complete");

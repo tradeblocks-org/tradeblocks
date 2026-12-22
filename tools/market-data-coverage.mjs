@@ -432,7 +432,8 @@ export async function makeOpenInterestProbe(marketRoot) {
 //
 // `sessions` are trading sessions, so a holiday is never judged. The newest
 // session's open interest can be published late: when that partition does not exist
-// at all it is `pending`, not missing. A partition that exists without one of its
+// at all it is `pending`, not missing. So is a session after it, in a window that
+// runs past yesterday. A partition that exists without one of its
 // roots is always missing that root. An unreadable partition lacks all of them.
 export async function assessOpenInterest({ sessions, latestSession, families, readRoots }) {
   const incompleteSessions = [];
@@ -449,7 +450,7 @@ export async function assessOpenInterest({ sessions, latestSession, families, re
         unreadable[underlying] = error instanceof Error ? error.message : String(error);
         continue;
       }
-      if (held === null && date === latestSession) {
+      if (held === null && date >= latestSession) {
         pending.push({ date, underlying });
         continue;
       }
@@ -628,6 +629,11 @@ export function readRootFailure(marketRoot) {
   }
 }
 
+// The newest session that had closed by the end of the day before `instant`.
+function latestCompletedSession(instant, isSession) {
+  return lookbackSessions(1, yesterdayET(new Date(instant)), isSession)[0];
+}
+
 // Checks the optional open-interest section. Returns a failure reason or null.
 function openInterestFailure(report, isSession) {
   const section = report.openInterest;
@@ -671,7 +677,9 @@ function openInterestFailure(report, isSession) {
     if (!isMap(entry) || badDate(entry.date) || !section.expected[entry.underlying]) {
       return `openInterest has an invalid pending entry: ${JSON.stringify(entry)}`;
     }
-    if (entry.date !== report.window?.to) return "only the newest session can be pending";
+    if (isSession !== null && entry.date < latestCompletedSession(report.generatedAt, isSession)) {
+      return `openInterest calls ${entry.date} pending, but a later session has closed`;
+    }
   }
   return null;
 }
@@ -1049,6 +1057,15 @@ export function yesterdayET(now = new Date()) {
   return shiftDate(todayET, -1);
 }
 
+async function loadTradingCalendar() {
+  await assertFreshDist();
+  const { isXnysSessionDate } = await import(pathToFileURL(DIST_ENTRYPOINT).href);
+  if (typeof isXnysSessionDate !== "function") {
+    throw new Error("TradeBlocks MCP dist is missing isXnysSessionDate — run npm run build:mcp.");
+  }
+  return isXnysSessionDate;
+}
+
 // Resolve the window, read the corpus, return the report. Shared by this CLI
 // and by refresh-market-data.mjs --missing so the two can never disagree about
 // what "missing" means.
@@ -1063,12 +1080,11 @@ export async function collectCoverage({
   // about to write, so a requested repair could be reported complete and
   // silently skipped.
   expected: expectedOverride = null,
+  // The trading calendar. Defaults to the built MCP package's; tests supply their own
+  // so they run without a build.
+  isSession = null,
 } = {}) {
-  await assertFreshDist();
-  const { isXnysSessionDate } = await import(pathToFileURL(DIST_ENTRYPOINT).href);
-  if (typeof isXnysSessionDate !== "function") {
-    throw new Error("TradeBlocks MCP dist is missing isXnysSessionDate — run npm run build:mcp.");
-  }
+  const isXnysSessionDate = isSession ?? (await loadTradingCalendar());
 
   const expected = resolveCoverageMembers(expectedOverride, env);
   const dataRoot = env.TRADEBLOCKS_DATA_ROOT || `${env.HOME}/tradeblocks-data`;
@@ -1142,7 +1158,7 @@ export async function collectCoverage({
     oiProbe = await makeOpenInterestProbe(marketRoot);
     const openInterest = await assessOpenInterest({
       sessions,
-      latestSession: lookbackSessions(1, yesterdayET(now), isXnysSessionDate)[0],
+      latestSession: latestCompletedSession(now, isXnysSessionDate),
       families: openInterestFamilies(args.oiRoots),
       readRoots: oiProbe.read,
     });

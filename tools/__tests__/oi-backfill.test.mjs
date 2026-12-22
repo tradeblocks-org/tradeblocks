@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,12 +19,61 @@ const SCRIPT = resolve(__dirname, "../oi-backfill.mjs");
 const DIST = resolve(__dirname, "../../packages/mcp-server/dist/test-exports.js");
 
 const { main, parseArgs, readPartitionRoots } = await import(pathToFileURL(SCRIPT).href);
-const dist = await import(pathToFileURL(DIST).href);
+
+// Reads and writes the same partitions as the packaged store, without needing a build.
+class PlainStore {
+  constructor({ conn, dataDir }) {
+    this.conn = conn;
+    this.dataDir = dataDir;
+  }
+  path(underlying, date) {
+    const dir = join(this.dataDir, "market/option_oi_daily", `underlying=${underlying}`);
+    return join(dir, `date=${date}`, "data.parquet");
+  }
+  async readOiDaily(underlying, date) {
+    const reader = await this.conn.runAndReadAll(
+      `SELECT ticker, expiration, strike, "right", open_interest
+         FROM read_parquet($1, hive_partitioning=false)`,
+      [this.path(underlying, date)],
+    );
+    return reader.getRows().map(([occ_ticker, expiration, strike, right, open_interest]) => ({
+      ...{ occ_ticker, date, expiration, strike, right },
+      open_interest: Number(open_interest),
+    }));
+  }
+  async writeOiDaily(underlying, date, rows) {
+    const file = this.path(underlying, date);
+    mkdirSync(dirname(file), { recursive: true });
+    const values = rows.map(
+      (r) =>
+        `('${r.occ_ticker}', '${r.expiration}', ${r.strike}, '${r.right}', ${r.open_interest})`,
+    );
+    await this.conn.run(
+      `COPY (SELECT * FROM (VALUES ${values.join(",")})
+               AS t(ticker, expiration, strike, "right", open_interest))
+         TO '${file}' (FORMAT parquet)`,
+    );
+  }
+}
+
+// Every case always runs against the plain store. Once the MCP package is built, as in
+// the MCP Server job, every case also runs against the packaged one.
+const stores = [
+  [
+    "a plain store",
+    {
+      ParquetOiDailyStore: PlainStore,
+      resolveMarketDir: (dataDir) => join(dataDir, "market"),
+      TickerRegistry: class {},
+    },
+  ],
+];
+if (existsSync(DIST)) stores.push(["the packaged store", await import(pathToFileURL(DIST).href)]);
 
 // An ordinary week: every weekday is a session, so every weekday has a partition.
 const WEEK = ["2026-04-08", "2026-04-09", "2026-04-10", "2026-04-13", "2026-04-14"];
 
-describe("open-interest backfill", () => {
+describe.each(stores)("open-interest backfill with %s", (_name, storage) => {
   let root;
   let calls;
   let openInterest;
@@ -30,11 +87,11 @@ describe("open-interest backfill", () => {
     savedCredentials = process.env.THETADATA_CREDENTIALS_FILE;
     process.env.THETADATA_CREDENTIALS_FILE = "unused";
     jest.spyOn(console, "log").mockImplementation(() => {});
-    // The real store and partition writer; only the vendor call is replaced.
+    // The driver itself is real; the vendor call is replaced.
     market = {
-      ParquetOiDailyStore: dist.ParquetOiDailyStore,
-      resolveMarketDir: dist.resolveMarketDir,
-      TickerRegistry: dist.TickerRegistry,
+      ParquetOiDailyStore: storage.ParquetOiDailyStore,
+      resolveMarketDir: storage.resolveMarketDir,
+      TickerRegistry: storage.TickerRegistry,
       ThetaMddsClient: class {
         async connect() {}
         close() {}
