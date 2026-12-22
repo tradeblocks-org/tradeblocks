@@ -8,6 +8,12 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 
 let COVERAGE_CLASSES;
 let assessCoverage;
+let assessOpenInterest;
+let collectCoverage;
+let makeOpenInterestProbe;
+let mergeOpenInterest;
+let openInterestFamilies;
+let parseCoverageArgs;
 let assessSpotSessionLengths;
 let coverageExitCode;
 let isSessionDate;
@@ -37,6 +43,12 @@ beforeAll(async () => {
   ({
     COVERAGE_CLASSES,
     assessCoverage,
+    assessOpenInterest,
+    collectCoverage,
+    makeOpenInterestProbe,
+    mergeOpenInterest,
+    openInterestFamilies,
+    parseCoverageArgs,
     assessSpotSessionLengths,
     CoverageWindowError,
     coverageExitCode,
@@ -176,11 +188,8 @@ describe("market-data coverage assessment", () => {
   });
 
   it("covers exactly the classes the refresh driver writes, and option_oi_daily is not one", () => {
-    // OI is written by tradeblocks' oi-backfill from MARKET_OI_ROOTS, which
-    // canonicalizes roots into underlyings (SPXW and SPX both land under
-    // underlying=SPX). Nothing here can derive that membership, so judging the
-    // class would produce a confident wrong verdict on the first box whose OI
-    // roots differ from its option underlyings.
+    // OI is written by oi-backfill.mjs from its own root list, so --missing cannot
+    // repair it. It is judged separately, only against roots the caller passes in.
     expect(COVERAGE_CLASSES.map((klass) => klass.name)).toEqual([
       "spot",
       "option_chain",
@@ -1441,5 +1450,189 @@ describe("the session count is evidence too", () => {
 
   it("says nothing about the count when it has no calendar to say it with", () => {
     expect(validateCoverageReport(report(1)).ok).toBe(true);
+  });
+});
+
+describe("open-interest contract families", () => {
+  const families = { SPX: ["SPXW", "SPX"], QQQ: ["QQQ"] };
+  const both = new Set(["SPX", "SPXW"]);
+  const sessions = ["2026-06-17", "2026-06-18", "2026-06-22"];
+  const priceComplete = {
+    schemaVersion: 1,
+    status: "complete",
+    sessions: 3,
+    incompleteSessions: [],
+    unreadable: [],
+    expected: { spot: ["SPX"], options: ["SPX"] },
+    marketRoot: "/data/market",
+    generatedAt: "2026-06-23T10:00:00.000Z",
+    window: { from: "2026-06-17", to: "2026-06-22" },
+    horizon: {
+      completeThrough: "2026-06-22",
+      contiguousFrom: "2026-06-17",
+      gapsBehind: [],
+      perClass: {
+        spot: "2026-06-22",
+        option_chain: "2026-06-22",
+        option_quote_minutes: "2026-06-22",
+        enriched: "2026-06-22",
+      },
+    },
+  };
+  // held: { "<date> <underlying>": Set | null | Error }; anything unnamed is whole.
+  const judge = (held = {}, latestSession = "2026-06-22") =>
+    assessOpenInterest({
+      sessions,
+      latestSession,
+      families,
+      readRoots: async (underlying, date) => {
+        const key = `${date} ${underlying}`;
+        const value = key in held ? held[key] : underlying === "SPX" ? both : new Set(["QQQ"]);
+        if (value instanceof Error) throw value;
+        return value;
+      },
+    });
+
+  it("takes its families from the caller, grouped the way the writer stores them", () => {
+    expect(openInterestFamilies(parseCoverageArgs(["--oi-roots", "SPXW SPX,qqq"]).oiRoots)).toEqual(
+      families,
+    );
+    expect(parseCoverageArgs([]).oiRoots).toBeNull();
+    expect(() => parseCoverageArgs(["--oi-roots", " "])).toThrow(/--oi-roots/);
+    expect(() => parseCoverageArgs(["--oi-roots"])).toThrow(/--oi-roots/);
+  });
+
+  it("names the session and the missing family, whichever one it is", async () => {
+    const result = await judge({
+      "2026-06-17 SPX": new Set(["SPXW"]),
+      "2026-06-18 SPX": new Set(["SPX"]),
+      "2026-06-18 QQQ": null,
+    });
+    expect(result.incompleteSessions).toEqual([
+      { date: "2026-06-17", missing: { SPX: ["SPX"] } },
+      { date: "2026-06-18", missing: { SPX: ["SPXW"], QQQ: ["QQQ"] } },
+    ]);
+    expect(result.pending).toEqual([]);
+  });
+
+  it("calls a newest session with no file pending, but a half-written one missing", async () => {
+    const late = await judge({ "2026-06-22 SPX": null });
+    expect(late.incompleteSessions).toEqual([]);
+    expect(late.pending).toEqual([{ date: "2026-06-22", underlying: "SPX" }]);
+    expect(validateCoverageReport(mergeOpenInterest(priceComplete, late), { isSession })).toEqual({
+      ok: true,
+      status: "complete",
+      incompleteSessions: null,
+    });
+
+    const half = await judge({ "2026-06-22 SPX": new Set(["SPXW"]) });
+    expect(half.incompleteSessions).toEqual([{ date: "2026-06-22", missing: { SPX: ["SPX"] } }]);
+    // The end of an older window is not the newest session, so it gets no grace.
+    const older = await judge({ "2026-06-22 SPX": null }, "2026-07-10");
+    expect(older.incompleteSessions).toEqual([
+      { date: "2026-06-22", missing: { SPX: ["SPXW", "SPX"] } },
+    ]);
+  });
+
+  it("counts an unreadable partition as missing and says why", async () => {
+    const result = await judge({ "2026-06-17 SPX": new Error("bad footer") });
+    expect(result.incompleteSessions).toEqual([
+      {
+        date: "2026-06-17",
+        missing: { SPX: ["SPXW", "SPX"] },
+        unreadable: { SPX: "bad footer" },
+      },
+    ]);
+  });
+
+  it("turns the verdict incomplete without moving the price horizon or the refresh list", async () => {
+    const gaps = await judge({ "2026-06-17 SPX": new Set(["SPXW"]) });
+    const report = mergeOpenInterest(priceComplete, gaps);
+    expect(coverageExitCode(report)).toBe(1);
+    expect(report.horizon).toEqual(priceComplete.horizon);
+    expect(selectMissingDates(report)).toEqual([]);
+    expect(validateCoverageReport(report, { isSession })).toEqual({
+      ok: true,
+      status: "incomplete",
+      incompleteSessions: 1,
+    });
+  });
+
+  it("refuses an open-interest section that contradicts itself", async () => {
+    const gaps = await judge({ "2026-06-17 SPX": new Set(["SPXW"]) });
+    const report = mergeOpenInterest(priceComplete, gaps);
+    const withSection = (change) => ({ ...report, openInterest: { ...gaps, ...change } });
+    const bad = [
+      { ...report, status: "complete" },
+      { ...report, openInterest: null },
+      withSection({ incompleteSessions: [] }),
+      withSection({ expected: {} }),
+      withSection({ incompleteSessions: [{ date: "2026-06-19", missing: { SPX: ["SPX"] } }] }),
+      withSection({ incompleteSessions: [{ date: "2026-06-17", missing: { SPX: ["RUT"] } }] }),
+      withSection({ incompleteSessions: [{ date: "2026-06-17", missing: {} }] }),
+      withSection({ pending: [{ date: "2026-06-17", underlying: "SPX" }] }),
+    ];
+    for (const candidate of bad) {
+      expect(validateCoverageReport(candidate, { isSession }).ok).toBe(false);
+    }
+  });
+
+  it("reads real partitions end to end, across a market holiday", async () => {
+    const { DuckDBInstance } = await import("@duckdb/node-api");
+    const root = mkdtempSync(resolve(tmpdir(), "coverage-oi-"));
+    const market = resolve(root, "market");
+    const instance = await DuckDBInstance.create(":memory:");
+    const connection = await instance.connect();
+    const write = async (dir, select) => {
+      mkdirSync(resolve(market, dir), { recursive: true });
+      await connection.run(
+        `COPY (${select}) TO '${resolve(market, dir, "data.parquet")}' (FORMAT parquet)`,
+      );
+    };
+    const tickers = (...roots) =>
+      roots.map((name) => `SELECT '${name}261218C05000000' AS ticker`).join(" UNION ALL ");
+    try {
+      // 2026-06-19 is a holiday between these sessions and has no partitions.
+      for (const date of sessions) {
+        await write(`spot/ticker=SPX/date=${date}`, "SELECT '16:15' AS time");
+        for (const dir of ["option_chain", "option_quote_minutes"]) {
+          await write(`${dir}/underlying=SPX/date=${date}`, "SELECT 1 AS x");
+        }
+        await write(`enriched/ticker=SPX/date=${date}`, "SELECT 1 AS x");
+      }
+      await write("option_oi_daily/underlying=SPX/date=2026-06-17", tickers("SPXW", "SPX"));
+      await write("option_oi_daily/underlying=SPX/date=2026-06-18", tickers("SPXW"));
+      const collect = (argv) =>
+        collectCoverage({
+          args: parseCoverageArgs(["--from", "2026-06-17", "--to", "2026-06-22", ...argv]),
+          env: {
+            TRADEBLOCKS_DATA_ROOT: root,
+            TRADEBLOCKS_SPOT_TICKERS: "SPX",
+            TRADEBLOCKS_OPTION_UNDERLYINGS: "SPX",
+          },
+          now: new Date("2026-06-23T10:00:00Z"),
+        });
+
+      const report = await collect(["--oi-roots", "SPXW SPX"]);
+      expect(report.status).toBe("incomplete");
+      expect(report.incompleteSessions).toEqual([]);
+      expect(report.openInterest).toEqual({
+        expected: { SPX: ["SPXW", "SPX"] },
+        incompleteSessions: [{ date: "2026-06-18", missing: { SPX: ["SPX"] } }],
+        pending: [{ date: "2026-06-22", underlying: "SPX" }],
+      });
+      // Without the root list the report is exactly what it was before.
+      const plain = await collect([]);
+      expect(plain.status).toBe("complete");
+      expect(plain).not.toHaveProperty("openInterest");
+
+      const probe = await makeOpenInterestProbe(market);
+      expect(await probe.read("SPX", "2026-06-22")).toBeNull();
+      await probe.close();
+    } finally {
+      connection.closeSync();
+      instance.closeSync();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

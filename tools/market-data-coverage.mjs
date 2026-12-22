@@ -30,6 +30,7 @@ import { dirname, resolve } from "path";
 import { fileURLToPath } from "url";
 import { closeSync, openSync, readFileSync, readSync, statSync } from "fs";
 
+import { parseRoots, readPartitionRoots, underlyingForRoot } from "./oi-backfill.mjs";
 import { ConfigError, assertFreshDist, parseList } from "./refresh-market-data.mjs";
 export {
   isEarlyCloseSession,
@@ -57,14 +58,10 @@ const PARQUET_MIN_BYTES = PARQUET_MAGIC.length * 2 + 4;
 // with the partition key each uses and which configured ticker list defines its
 // membership. This set is deliberately exactly what `--missing` can repair.
 //
-// `option_oi_daily` is NOT here. It is written by `tools/oi-backfill.mjs` from
-// its own root list (`MARKET_OI_ROOTS`), which canonicalizes roots into
-// underlyings — SPXW and SPX both land under `underlying=SPX`. Nothing in this
-// process can derive that membership without reimplementing the OI driver's
-// canonicalization, and an expectation we cannot derive correctly is a false
-// verdict waiting for the first installation whose OI roots differ from its option
-// underlyings. Reporting a class this probe cannot judge is worse than not
-// reporting it: repair an OI hole with that driver.
+// `option_oi_daily` is NOT here. It is written by `tools/oi-backfill.mjs` from its
+// own root list, so `--missing` cannot repair it and the ticker lists above do not
+// define its membership. It is judged separately, by contract root, only when the
+// caller passes that root list (`--oi-roots`). See assessOpenInterest.
 // The canonical ticker-token grammar, shared with the refresh driver's parseList.
 const TICKER_TOKEN_RE = /^[A-Z0-9]+$/;
 const SESSION_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -391,6 +388,96 @@ export async function makeLastSpotBarProbe(marketRoot) {
   };
 }
 
+// { underlying: [roots] } for the roots the caller says the OI driver writes.
+export function openInterestFamilies(roots) {
+  const families = {};
+  for (const root of roots) (families[underlyingForRoot(root)] ??= []).push(root);
+  return families;
+}
+
+// Which contract roots each session's open-interest partition holds. Resolves to
+// null when the partition is absent and throws when it cannot be read.
+export async function makeOpenInterestProbe(marketRoot) {
+  const { DuckDBInstance } = await import("@duckdb/node-api");
+  const instance = await DuckDBInstance.create(":memory:", {
+    memory_limit: "512MB",
+    threads: "2",
+  });
+  const connection = await instance.connect();
+  return {
+    async read(underlying, date) {
+      const artifact = resolve(
+        marketRoot,
+        "option_oi_daily",
+        `underlying=${underlying}`,
+        `date=${date}`,
+        "data.parquet",
+      );
+      try {
+        statSync(artifact);
+      } catch (error) {
+        if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return null;
+        throw error;
+      }
+      return readPartitionRoots(connection, artifact);
+    },
+    async close() {
+      connection.closeSync?.();
+      instance.closeSync?.();
+    },
+  };
+}
+
+// Names each session and the contract roots its open-interest partition lacks.
+//
+// `sessions` are trading sessions, so a holiday is never judged. The newest
+// session's open interest can be published late: when that partition does not exist
+// at all it is `pending`, not missing. A partition that exists without one of its
+// roots is always missing that root. An unreadable partition lacks all of them.
+export async function assessOpenInterest({ sessions, latestSession, families, readRoots }) {
+  const incompleteSessions = [];
+  const pending = [];
+  for (const date of sessions) {
+    const missing = {};
+    const unreadable = {};
+    for (const [underlying, roots] of Object.entries(families)) {
+      let held;
+      try {
+        held = await readRoots(underlying, date);
+      } catch (error) {
+        missing[underlying] = [...roots];
+        unreadable[underlying] = error instanceof Error ? error.message : String(error);
+        continue;
+      }
+      if (held === null && date === latestSession) {
+        pending.push({ date, underlying });
+        continue;
+      }
+      const absent = roots.filter((root) => !held?.has(root));
+      if (absent.length > 0) missing[underlying] = absent;
+    }
+    if (Object.keys(missing).length > 0) {
+      incompleteSessions.push({
+        date,
+        missing,
+        ...(Object.keys(unreadable).length > 0 ? { unreadable } : {}),
+      });
+    }
+  }
+  return { expected: families, incompleteSessions, pending };
+}
+
+// Open-interest gaps make the verdict `incomplete`, but stay out of the report's own
+// `incompleteSessions` and `horizon`: those drive the refresh driver's work list and
+// describe how far price data reaches, and an open-interest gap changes neither.
+export function mergeOpenInterest(report, openInterest) {
+  return {
+    ...report,
+    status: openInterest.incompleteSessions.length > 0 ? "incomplete" : report.status,
+    openInterest,
+  };
+}
+
 // Calendar-aware session-length verdict over existing spot partitions.
 // `present` prevents a missing file (already an incomplete finding) from being
 // mislabeled unreadable. A present file that cannot be parsed is UNKNOWN.
@@ -541,6 +628,54 @@ export function readRootFailure(marketRoot) {
   }
 }
 
+// Checks the optional open-interest section. Returns a failure reason or null.
+function openInterestFailure(report, isSession) {
+  const section = report.openInterest;
+  const isMap = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!isMap(section)) return "openInterest is not an object";
+  if (report.status === "unknown") return "an unknown verdict cannot carry openInterest";
+  if (!isMap(section.expected) || Object.keys(section.expected).length === 0) {
+    return "openInterest.expected names no underlyings";
+  }
+  for (const [underlying, roots] of Object.entries(section.expected)) {
+    const tokens = Array.isArray(roots) && roots.length > 0 ? [underlying, ...roots] : [null];
+    if (!tokens.every((token) => typeof token === "string" && TICKER_TOKEN_RE.test(token))) {
+      return `openInterest.expected.${underlying} is not a list of canonical roots`;
+    }
+  }
+  const badDate = (date) =>
+    !isSessionDate(date) ||
+    date < report.window?.from ||
+    date > report.window?.to ||
+    (isSession !== null && !isSession(date));
+  if (!Array.isArray(section.incompleteSessions) || !Array.isArray(section.pending)) {
+    return "openInterest.incompleteSessions and pending must be arrays";
+  }
+  const seen = new Set();
+  for (const entry of section.incompleteSessions) {
+    if (!isMap(entry) || badDate(entry.date) || seen.has(entry.date)) {
+      return `openInterest names an invalid session: ${JSON.stringify(entry)}`;
+    }
+    seen.add(entry.date);
+    if (!isMap(entry.missing) || Object.keys(entry.missing).length === 0) {
+      return `openInterest ${entry.date} names no missing roots`;
+    }
+    for (const [underlying, roots] of Object.entries(entry.missing)) {
+      const expected = section.expected[underlying] ?? [];
+      if (!Array.isArray(roots) || !roots.length || !roots.every((r) => expected.includes(r))) {
+        return `openInterest ${entry.date} ${underlying} names roots that were not expected`;
+      }
+    }
+  }
+  for (const entry of section.pending) {
+    if (!isMap(entry) || badDate(entry.date) || !section.expected[entry.underlying]) {
+      return `openInterest has an invalid pending entry: ${JSON.stringify(entry)}`;
+    }
+    if (entry.date !== report.window?.to) return "only the newest session can be pending";
+  }
+  return null;
+}
+
 // The producer's own conformance check for a v1 report, exported so the consumer
 // can call it INSTEAD OF keeping a hand-written copy of this contract.
 //
@@ -658,11 +793,16 @@ export function validateCoverageReport(report, options = {}) {
   if (!expected.spot.length && !expected.options.length) {
     return fail("expected names no members, so no session can be missing");
   }
+  if (report.openInterest !== undefined) {
+    const reason = openInterestFailure(report, isSession);
+    if (reason) return fail(reason);
+  }
+  const oiSessions = report.openInterest?.incompleteSessions ?? [];
   // Semantics, not just shape: a verdict must agree with the evidence it carries.
-  if (report.status === "complete" && report.incompleteSessions.length) {
+  if (report.status === "complete" && (report.incompleteSessions.length || oiSessions.length)) {
     return fail("complete report names missing sessions");
   }
-  if (report.status === "incomplete" && !report.incompleteSessions.length) {
+  if (report.status === "incomplete" && !report.incompleteSessions.length && !oiSessions.length) {
     return fail("incomplete report names no sessions");
   }
   if (report.status !== "unknown" && report.sessions === 0) {
@@ -831,12 +971,22 @@ export function validateCoverageReport(report, options = {}) {
     }
   }
 
-  const count = report.status === "incomplete" ? report.incompleteSessions.length : null;
+  const count =
+    report.status === "incomplete"
+      ? new Set([...report.incompleteSessions, ...oiSessions].map((entry) => entry.date)).size
+      : null;
   return { ok: true, status: report.status, incompleteSessions: count };
 }
 
 export function parseCoverageArgs(argv) {
-  const args = { from: null, to: null, lookback: null, json: false, validate: null };
+  const args = {
+    from: null,
+    to: null,
+    lookback: null,
+    json: false,
+    validate: null,
+    oiRoots: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--json") {
@@ -856,6 +1006,12 @@ export function parseCoverageArgs(argv) {
         }
         args[arg.slice(2)] = next;
       }
+    } else if (arg === "--oi-roots") {
+      const roots = parseRoots(argv[++i]);
+      if (roots.length === 0 || !roots.every((root) => TICKER_TOKEN_RE.test(root))) {
+        throw new ConfigError("--oi-roots requires a list of contract roots");
+      }
+      args.oiRoots = roots;
     } else if (arg === "--validate") {
       const next = argv[++i];
       if (next === undefined) throw new ConfigError("--validate requires a path");
@@ -971,6 +1127,7 @@ export async function collectCoverage({
   }
 
   let lastBarProbe;
+  let oiProbe;
   try {
     lastBarProbe = await makeLastSpotBarProbe(marketRoot);
     const lengths = await assessSpotSessionLengths({
@@ -980,9 +1137,19 @@ export async function collectCoverage({
       present: presenceProbe,
       readLastBar: lastBarProbe.read,
     });
-    return selfCheck(mergeSpotSessionLengths(reportWithProvenance, lengths), isXnysSessionDate);
+    const report = mergeSpotSessionLengths(reportWithProvenance, lengths);
+    if (!args.oiRoots || report.status === "unknown") return selfCheck(report, isXnysSessionDate);
+    oiProbe = await makeOpenInterestProbe(marketRoot);
+    const openInterest = await assessOpenInterest({
+      sessions,
+      latestSession: lookbackSessions(1, yesterdayET(now), isXnysSessionDate)[0],
+      families: openInterestFamilies(args.oiRoots),
+      readRoots: oiProbe.read,
+    });
+    return selfCheck(mergeOpenInterest(report, openInterest), isXnysSessionDate);
   } finally {
     await lastBarProbe?.close();
+    await oiProbe?.close();
   }
 }
 
@@ -1005,15 +1172,17 @@ function printHelp() {
 Reports which XNYS trading sessions are missing market-data partitions.
 
 Covers the four classes the refresh driver writes: spot, option_chain,
-option_quote_minutes, enriched. option_oi_daily is OUT OF SCOPE — it is written
-by tradeblocks' tools/oi-backfill.mjs from its own root list, whose membership
-this probe cannot derive. Check and repair OI with that driver.
+option_quote_minutes, enriched. With --oi-roots it also checks that each session's
+option_oi_daily partition holds every contract root. Repair open interest with
+tools/oi-backfill.mjs; refresh-market-data.mjs does not write it.
 
 Options:
   --lookback N        Check the last N trading sessions ending yesterday ET
                       (default 30). Mutually exclusive with --from/--to.
   --from YYYY-MM-DD   Window start (requires --to).
   --to YYYY-MM-DD     Window end (requires --from).
+  --oi-roots "A B"    Contract roots expected in open interest: the same list
+                      oi-backfill.mjs is given as --roots. Not checked without it.
   --json              Emit the machine-readable report instead of the table.
   --validate PATH     Check that PATH is a conformant v1 coverage report and
                       print "<status>\\t<incompleteCount>". Exit 0 conformant,
@@ -1064,6 +1233,18 @@ function renderReport(report) {
       })
       .join(" ");
     lines.push(`[coverage]   ${entry.date}  ${cells}`);
+  }
+  for (const entry of report.openInterest?.incompleteSessions ?? []) {
+    for (const [underlying, roots] of Object.entries(entry.missing)) {
+      const reason = entry.unreadable?.[underlying];
+      lines.push(
+        `[coverage]   ${entry.date}  open interest ${underlying} missing ${roots.join(",")}` +
+          (reason ? ` (unreadable: ${reason})` : ""),
+      );
+    }
+  }
+  for (const { date, underlying } of report.openInterest?.pending ?? []) {
+    lines.push(`[coverage]   ${date}  open interest ${underlying} not published yet`);
   }
   const repairable = report.incompleteSessions.map((entry) => entry.date);
   if (repairable.length > 0) {
