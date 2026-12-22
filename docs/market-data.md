@@ -461,8 +461,10 @@ writing data. `node tools/market-data-coverage.mjs --json --lookback 30`
 reports the last 30 trading sessions (exit 0 complete, 1 incomplete, 2 unknown).
 Both tools use `TRADEBLOCKS_DATA_ROOT`, `TRADEBLOCKS_SPOT_TICKERS`, and
 `TRADEBLOCKS_OPTION_UNDERLYINGS`. Coverage reports can be checked with
-`node tools/market-data-coverage.mjs --validate <report.json>`. Missing or stale
-MCP dist fails with a build instruction; the tools never build it themselves.
+`node tools/market-data-coverage.mjs --validate <report.json>`. Add
+`--oi-roots "SPXW SPX"`, the same list given to `tools/oi-backfill.mjs --roots`,
+to also check that each session's open interest holds every contract root. Without
+it, open interest is not checked. Missing or stale MCP dist fails with a build instruction; the tools never build it themselves.
 
 ### import_flat_file
 
