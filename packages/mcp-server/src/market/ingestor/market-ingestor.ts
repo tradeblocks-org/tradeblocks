@@ -30,6 +30,14 @@ import {
   XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH,
   isXnysSessionDate,
 } from "../provenance/xnys-session-calendar.ts";
+import {
+  affectedSessions,
+  recomputeDependents,
+  snapshotBeforeWrite,
+  snapshotDailyOhlc,
+  type AffectedSessions,
+  type RecomputedRange,
+} from "../../utils/enrichment-recompute.ts";
 
 export interface MarketIngestorDeps {
   stores: MarketStores;
@@ -171,11 +179,53 @@ function unsupportedProviderResult(
 
 export class MarketIngestor {
   private readonly deps: MarketIngestorDeps;
+  /** Sessions whose daily bar changed and whose later sessions are not yet recomputed. */
+  private readonly affected = new Map<string, AffectedSessions>();
+  private deferrals = 0;
   constructor(deps: MarketIngestorDeps) {
     this.deps = deps;
   }
 
+  /**
+   * Hold back the recompute of later sessions until recomputeDeferred(), so a
+   * run over many days does it once. Calls nest; the outermost one recomputes.
+   */
+  deferRecompute(): void {
+    this.deferrals += 1;
+  }
+
+  /**
+   * Recompute every later session that depends on a daily bar changed since
+   * deferRecompute(). Call it even when the run failed part-way: the bars
+   * already written still changed.
+   */
+  async recomputeDeferred(): Promise<RecomputedRange[]> {
+    if (this.deferrals > 0) this.deferrals -= 1;
+    if (this.deferrals > 0 || this.affected.size === 0) return [];
+    const ranges = await recomputeDependents(this.deps.stores, this.affected);
+    this.affected.clear();
+    return ranges;
+  }
+
+  private noteAffected(ticker: string, sessions: AffectedSessions | null): void {
+    if (!sessions) return;
+    const known = this.affected.get(ticker);
+    this.affected.set(ticker, {
+      first: known && known.first < sessions.first ? known.first : sessions.first,
+      last: known && known.last > sessions.last ? known.last : sessions.last,
+    });
+  }
+
   async ingestBars(opts: IngestBarsOptions): Promise<IngestResult> {
+    this.deferRecompute();
+    try {
+      return await this.writeBarsAndEnrich(opts);
+    } finally {
+      await this.recomputeDeferred();
+    }
+  }
+
+  private async writeBarsAndEnrich(opts: IngestBarsOptions): Promise<IngestResult> {
     const provider = this.resolveProvider(opts.provider);
     const timespan = opts.timespan ?? "1d";
 
@@ -223,11 +273,25 @@ export class MarketIngestor {
       if (bars.length === 0) continue;
 
       const byDate = this.groupBarsByDate(bars);
-      for (const [date, dayBars] of byDate) {
-        await this.deps.stores.spot.writeBars(normalizedTicker, date, dayBars);
-        totalRows += dayBars.length;
-        if (!minDate || date < minDate) minDate = date;
-        if (!maxDate || date > maxDate) maxDate = date;
+      const written = [...byDate.keys()].sort();
+      const first = written[0];
+      const last = written[written.length - 1];
+      const before = opts.skipEnrichment
+        ? null
+        : await snapshotBeforeWrite(this.deps.stores, normalizedTicker, first, last);
+      try {
+        for (const [date, dayBars] of byDate) {
+          await this.deps.stores.spot.writeBars(normalizedTicker, date, dayBars);
+          totalRows += dayBars.length;
+          if (!minDate || date < minDate) minDate = date;
+          if (!maxDate || date > maxDate) maxDate = date;
+        }
+      } finally {
+        // Also after a failed write: the dates before it did change.
+        if (before) {
+          const after = await snapshotDailyOhlc(this.deps.stores, normalizedTicker, first, last);
+          this.noteAffected(normalizedTicker, affectedSessions(before, after));
+        }
       }
     }
 
@@ -1346,6 +1410,15 @@ export class MarketIngestor {
   }
 
   async refresh(opts: RefreshOptions): Promise<RefreshResult> {
+    this.deferRecompute();
+    try {
+      return await this.refreshSession(opts);
+    } finally {
+      await this.recomputeDeferred();
+    }
+  }
+
+  private async refreshSession(opts: RefreshOptions): Promise<RefreshResult> {
     if (opts.provenance) {
       return runCanonicalProvenanceRefresh(this, this.deps, {
         ...opts,

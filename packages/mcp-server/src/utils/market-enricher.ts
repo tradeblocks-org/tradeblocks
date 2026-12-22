@@ -571,11 +571,13 @@ export interface EnrichmentResult {
  * Tier 1 fields depend on prior sessions: Gap_Pct / Prior_Close /
  * Prev_Return_Pct (1-2 sessions), Return_20D / Realized_Vol_20D (20),
  * Price_vs_SMA50_Pct (50) and the recursive Wilder RSI_14 / ATR / EMA21
- * smoothing. 200 calendar days (~138 sessions) covers the longest finite
- * window (SMA50) with room for the recursive smoothers to converge, so a
- * recompute that starts at date D reads OHLCV from D minus this many days.
+ * smoothing. The smoothers never quite forget where they started: at 200 days
+ * RSI_14 still moved by up to 0.02 with the night it was computed. At 600
+ * calendar days (~410 sessions) the start no longer shows at 1e-9, the
+ * tolerance stored values are held to, so any run gives the same result. It
+ * also covers the 252 sessions behind ivr and ivp.
  */
-export const ENRICHMENT_LOOKBACK_CALENDAR_DAYS = 200;
+export const ENRICHMENT_LOOKBACK_CALENDAR_DAYS = 600;
 
 /** First calendar date read to (re)compute sessions starting at `from`. */
 export function enrichmentLookbackStart(from: string): string {
@@ -1345,7 +1347,7 @@ export async function runContextEnrichment(
  * Run all three tiers of market enrichment for a given ticker.
  *
  * Tier 1: Compute and write OHLCV-derived fields to market.enriched using a
- *         200-day lookback window from the persisted watermark.
+ *         lookback window (ENRICHMENT_LOOKBACK_CALENDAR_DAYS) before the persisted watermark.
  * Tier 2: Compute and write VIX-derived fields to market.enriched_context.
  * Tier 3: Compute intraday timing fields (High_Time, Low_Time, High_Before_Low,
  *         Reversal_Type, Opening_Drive_Strength, Intraday_Realized_Vol) from
@@ -1356,7 +1358,7 @@ export async function runContextEnrichment(
  * absent, a direct call using `opts.dataDir`. The legacy SQL watermark path
  * on the metadata sync table has been removed.
  *
- * Note: wilder_state column exists but is NOT written (superseded by 200-day lookback).
+ * Note: wilder_state column exists but is NOT written (superseded by the lookback).
  *
  * @param conn - Active DuckDB connection with market catalog attached
  * @param ticker - Normalized ticker symbol (e.g., "SPX")
@@ -1418,7 +1420,7 @@ export async function runEnrichment(
       }
     }
 
-    // 2. Bounded refreshes retain their 200-day indicator lookback. An
+    // 2. Bounded refreshes retain their indicator lookback. An
     // unbounded enrichment must inspect the whole ticker history: a newer
     // refresh watermark can coexist with unpublished older sessions.
     const watermarkLookback = watermark ? enrichmentLookbackStart(watermark) : null;
@@ -1582,7 +1584,7 @@ export async function runEnrichment(
         // call already rewrites its whole [from, to] window below; forceFull
         // must not also rewrite the lookback warmup rows read before `from`.
         if (forceFull && unbounded) return true;
-        // A bounded call reads `from − 200d` of warmup rows computed from a
+        // A bounded call reads a lookback of warmup rows computed from a
         // cut-off series. Never write one before `from` (that would null or
         // skew good published rows), whether or not a watermark exists. The
         // only exception is a row after the watermark: it is unpublished, and

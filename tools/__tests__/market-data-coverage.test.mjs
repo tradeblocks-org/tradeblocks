@@ -1577,6 +1577,20 @@ describe("open-interest contract families", () => {
     }
   });
 
+  it("refuses a malformed report instead of throwing", async () => {
+    const late = mergeOpenInterest(priceComplete, await judge({ "2026-06-22 SPX": null }));
+    const gap = { date: "2026-06-18", classes: {} };
+    for (const [candidate, reason] of [
+      [{ ...late, generatedAt: "not a time" }, /generatedAt/],
+      [{ ...late, window: null }, /window/],
+      [{ ...late, status: "incomplete", incompleteSessions: [gap], window: undefined }, /window/],
+    ]) {
+      const result = validateCoverageReport(candidate, { isSession });
+      expect(result.ok).toBe(false);
+      expect(result.reason).toMatch(reason);
+    }
+  });
+
   it("reads real partitions end to end, across a market holiday", async () => {
     const { DuckDBInstance } = await import("@duckdb/node-api");
     const root = mkdtempSync(resolve(tmpdir(), "coverage-oi-"));

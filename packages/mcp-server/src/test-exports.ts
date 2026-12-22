@@ -180,8 +180,10 @@ export {
   type EnrichedContextRow,
 } from "./utils/market-enricher.ts";
 
-// Export market enrichment utilities for integration testing
+// Export market enrichment utilities for integration testing and tools/
+export { lastDependentDate } from "./utils/enrichment-recompute.ts";
 export {
+  ENRICHMENT_LOOKBACK_CALENDAR_DAYS,
   runEnrichment,
   runContextEnrichment,
   type EnrichmentResult,

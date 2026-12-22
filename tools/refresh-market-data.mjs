@@ -901,6 +901,9 @@ async function main() {
       providerFactory: () => provider,
     });
 
+    // A changed price reaches later sessions' indicators. Recompute those once,
+    // after the last date, instead of once per date.
+    ingestor.deferRecompute();
     for (const asOf of dates) {
       const startMs = Date.now();
       try {
@@ -985,6 +988,9 @@ async function main() {
         console.error(`[refresh] ${asOf} threw: ${msg}`);
         // Continue to next date — don't lose a multi-day backfill to one bad day.
       }
+    }
+    for (const range of await ingestor.recomputeDeferred()) {
+      console.log(`[refresh] recomputed indicators ${range.ticker} ${range.from}..${range.to}`);
     }
   } finally {
     // Parquet mode: close() tears down the :memory: host (nothing attached, no

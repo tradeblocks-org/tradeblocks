@@ -773,10 +773,8 @@ export function validateCoverageReport(report, options = {}) {
     }
     // A session outside the window was never checked, so it cannot be something
     // this report found — and it would still become a refresh target.
-    if (
-      report.window !== null &&
-      (entry.date < report.window.from || entry.date > report.window.to)
-    ) {
+    // A malformed window is refused below, by the check that owns it.
+    if (entry.date < report.window?.from || entry.date > report.window?.to) {
       return fail(`incompleteSessions names ${entry.date}, outside the window that was checked`);
     }
     // When the caller can settle it, the date must be a real trading session.
@@ -800,10 +798,6 @@ export function validateCoverageReport(report, options = {}) {
   }
   if (!expected.spot.length && !expected.options.length) {
     return fail("expected names no members, so no session can be missing");
-  }
-  if (report.openInterest !== undefined) {
-    const reason = openInterestFailure(report, isSession);
-    if (reason) return fail(reason);
   }
   const oiSessions = report.openInterest?.incompleteSessions ?? [];
   // Semantics, not just shape: a verdict must agree with the evidence it carries.
@@ -860,6 +854,12 @@ export function validateCoverageReport(report, options = {}) {
         `report claims ${report.sessions} session(s) but ${report.window.from}..${report.window.to} holds ${actual}`,
       );
     }
+  }
+
+  // Judged only now: it reads the timestamp and window checked above.
+  if (report.openInterest !== undefined) {
+    const reason = openInterestFailure(report, isSession);
+    if (reason) return fail(reason);
   }
 
   // The horizon is part of the statement, not a decoration: a verdict that
