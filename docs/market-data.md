@@ -806,7 +806,8 @@ The interactive `enrich_market_data` call checks the requested ticker's full spo
 history and fills unpublished sessions, even if a newer one-day refresh already
 advanced its watermark. Its temporary working table reads only that ticker's
 existing enriched slices; cross-ticker VIX context reads spot history separately.
-`refresh_market_data` publishes the requested session only. A failed publication
+`refresh_market_data` publishes the requested session, plus later sessions when a
+stored price changed. A failed publication
 does not advance the ticker's enrichment watermark.
 
 ### Re-imports and recomputing enrichment
@@ -815,8 +816,24 @@ Derived fields depend on earlier sessions: `Gap_Pct` and `Prior_Close` on the
 prior close, `Prev_Return_Pct` on two sessions back, `Return_20D` /
 `Realized_Vol_20D` / `Price_vs_SMA50_Pct` on rolling windows, and `RSI_14`,
 `ATR_Pct` and `Price_vs_EMA21_Pct` on recursive smoothing. A recompute that
-starts at date D therefore reads OHLCV from 200 calendar days before D
-(about 138 sessions) and rewrites every session in its window.
+starts at date D therefore reads OHLCV from 600 calendar days before D
+(about 410 sessions) and rewrites every session in its window.
+
+Downloads (`fetch_bars`, `refresh_market_data` and
+`tools/refresh-market-data.mjs`) compare the day's OHLC before and after the
+write. When a stored day changed or a missing one was filled in, every later
+session that reads it is recomputed in the same run. Three cases do not do this,
+so run the check below after them: a refresh with `--provenance`, which publishes
+only its own session; `import_flat_file`, which writes bars and never enriches;
+and a run that was killed or reported a recompute error.
+
+`node tools/enrichment-check.mjs` rebuilds the indicators from the stored prices
+in a temporary folder and lists every stored value that no longer matches (exit 0
+match, 1 stale, 2 could not run). It uses `TRADEBLOCKS_DATA_ROOT` and
+`TRADEBLOCKS_SPOT_TICKERS`, needs the Parquet layout, and only reads. Add
+`--repair --backup <new folder>` to replace what it lists, and
+`--restore <folder>` to undo that. `--known-split TICKER:YYYY-MM-DD` sets aside
+sessions that read across a split the stored prices are not adjusted for.
 
 `import_market_csv` and `import_from_database` compare the ticker's daily OHLC
 for the imported span before and after the write. When any session changed,
