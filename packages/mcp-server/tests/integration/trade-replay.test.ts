@@ -889,8 +889,164 @@ describe("replay_trade integration", () => {
       );
 
       await expect(replaySpySpread()).rejects.toThrow(
-        /leg 2 SPY250117C00475000: 3 quote rows, none usable \(bid and ask must both be positive, at or after 09:32 ET\)/,
+        /leg 2 SPY250117C00475000: 3 quote rows, none usable \(bid and ask must both be positive, or bid 0 with ask at most 0\.1, at or after 09:32 ET\)/,
       );
+    });
+
+    test("a no-bid wing (bid 0, ask <= 0.10 all session) replays instead of refusing the trade", async () => {
+      await seedOptionQuotes("SPY250117C00470000", "SPY", SPY_470C_BARS);
+      await stores.quote.writeQuotes(
+        "SPY",
+        "2025-01-17",
+        ["09:32", "09:33", "09:34"].map((time) => ({
+          occ_ticker: "SPY250117C00475000",
+          timestamp: `2025-01-17 ${time}`,
+          bid: 0,
+          ask: 0.05,
+        })),
+      );
+
+      const replay = await replaySpySpread();
+      expect(replay.legs.map((leg) => leg.occTicker)).toEqual([
+        "SPY250117C00470000",
+        "SPY250117C00475000",
+      ]);
+      expect(replay.pnlPath.length).toBeGreaterThan(0);
+    });
+
+    const seedSpotAndQuotes = async (
+      provenance470: Partial<QuoteRow>,
+      provenance475: Partial<QuoteRow> = provenance470,
+    ) => {
+      const times = ["09:32", "09:33", "09:34"];
+      const rows = (occ_ticker: string, mid: number, extra: Partial<QuoteRow>): QuoteRow[] =>
+        times.map((time) => ({
+          occ_ticker,
+          timestamp: `2025-01-17 ${time}`,
+          bid: mid - 0.05,
+          ask: mid + 0.05,
+          ...extra,
+        }));
+      await stores.quote.writeQuotes("SPY", "2025-01-17", [
+        ...rows("SPY250117C00470000", 5, provenance470),
+        ...rows("SPY250117C00475000", 3, provenance475),
+      ]);
+      for (const time of times) {
+        await conn.run(
+          `INSERT INTO market.spot VALUES ('SPY', '2025-01-17', '${time}', 469, 472, 470, 471, NULL, NULL)`,
+        );
+      }
+    };
+    // As the ThetaData per-contract path stores them.
+    const THETA: Partial<QuoteRow> = { source: "nbbo", greeks_source: "thetadata" };
+    const BAR_MARK = 471; // (472 + 470) / 2
+
+    test("the greeks spot is the minute bar's open, time-aligned with the quote snapshot", async () => {
+      await seedSpotAndQuotes(THETA);
+      const replay = await replaySpySpread();
+      expect(replay.pnlPath[0].underlyingPrice).toBe(469);
+      expect(replay.spotBasis).toBe("minute_open");
+      expect(replay).not.toHaveProperty("notes");
+    });
+
+    test("Massive minute closes (end of the minute) keep the bar's mark as spot", async () => {
+      await seedSpotAndQuotes({ source: "synth_close", greeks_source: "computed" });
+      const replay = await replaySpySpread();
+      expect(replay.pnlPath[0].underlyingPrice).toBe(BAR_MARK);
+      expect(replay.spotBasis).toBe("bar_mark");
+      expect(replay).not.toHaveProperty("notes");
+    });
+
+    test("quotes that do not name their provider keep the bar's mark and say so", async () => {
+      // Massive's quotes tier and ThetaData's bulk path both look like this.
+      await seedSpotAndQuotes({ source: "nbbo", greeks_source: "computed" });
+      const replay = await replaySpySpread();
+      expect(replay.pnlPath[0].underlyingPrice).toBe(BAR_MARK);
+      expect(replay.spotBasis).toBe("bar_mark");
+      expect(replay.notes).toEqual([expect.stringMatching(/^Greeks on 1 date\(s\) use .*mark/)]);
+    });
+
+    test("one leg of unknown timing keeps the bar's mark for the whole date", async () => {
+      await seedSpotAndQuotes(THETA, { source: "nbbo", greeks_source: "computed" });
+      const replay = await replaySpySpread();
+      expect(replay.pnlPath[0].underlyingPrice).toBe(BAR_MARK);
+    });
+
+    test("a broken no-bid row on an in-the-money leg carries the last price and is reported", async () => {
+      await seedOptionQuotes("SPY250117C00475000", "SPY", SPY_475C_BARS);
+      const row = (time: string, bid: number, ask: number): QuoteRow => ({
+        occ_ticker: "SPY250117C00470000",
+        timestamp: `2025-01-17 ${time}`,
+        bid,
+        ask,
+      });
+      await stores.quote.writeQuotes("SPY", "2025-01-17", [
+        row("09:32", 4.9, 5.1),
+        row("09:33", 0, 0.05),
+        row("09:34", 5.1, 5.3),
+      ]);
+      const replay = await replaySpySpread();
+      expect(replay.pnlPath.map((p) => p.legPrices[0])).toEqual(
+        [5, 5, 5.2].map((v) => expect.closeTo(v, 10)),
+      );
+      expect(replay.notes).toEqual([
+        expect.stringMatching(/^Leg 1 SPY250117C00470000: 1 no-bid quote\(s\) not used/),
+      ]);
+    });
+
+    test("greeks solved at the lower bound are counted and reported by every replay tool", async () => {
+      // SPY 471 (bar mark): the 450 call is worth at least 21; the quote says 20.9.
+      const legs = [
+        {
+          ticker: "SPY",
+          strike: 450,
+          type: "C" as const,
+          expiry: "2025-01-17",
+          quantity: 1,
+          entry_price: 20,
+        },
+      ];
+      await stores.quote.writeQuotes(
+        "SPY",
+        "2025-01-17",
+        ["09:32", "09:33", "09:34"].map((time) => ({
+          occ_ticker: "SPY250117C00450000",
+          timestamp: `2025-01-17 ${time}`,
+          bid: 20.85,
+          ask: 20.95,
+          source: "synth_close" as const,
+        })),
+      );
+      for (const time of ["09:32", "09:33", "09:34"]) {
+        await conn.run(
+          `INSERT INTO market.spot VALUES ('SPY', '2025-01-17', '${time}', 469, 472, 470, 471, NULL, NULL)`,
+        );
+      }
+      const args = { legs, open_date: "2025-01-17", close_date: "2025-01-17", multiplier: 100 };
+      const replay = await handleReplayTrade(
+        { ...args, format: "summary" },
+        "/tmp/test-replay",
+        stores,
+        conn,
+      );
+      const note = expect.stringMatching(/^3 leg-minute\(s\) were quoted slightly below/);
+      expect(replay.adjustedLegPoints).toBe(3);
+      expect(replay.notes).toEqual([note]);
+      const decomposed = await handleDecomposeGreeks(
+        { ...args, format: "summary", skip_quotes: false },
+        "/tmp/test-replay",
+        stores,
+        conn,
+      );
+      expect(decomposed.adjustedLegPoints).toBe(3);
+      expect(decomposed.replayNotes).toEqual([note]);
+      const exits = await handleAnalyzeExitTriggers(
+        { ...args, triggers: [{ type: "positionDelta", threshold: 5 }], format: "summary" },
+        "/tmp/test-replay",
+        stores,
+        conn,
+      );
+      expect(exits.replayNotes).toEqual([note]);
     });
 
     test("a quote-read failure is surfaced, not read as missing data", async () => {

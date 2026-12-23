@@ -46,6 +46,8 @@ export interface TradeInput {
   legs: ReplayLeg[];
   /** Entry cost for percentage-based triggers (D-11). */
   entryCost?: number;
+  /** Leg-minutes of the replay whose greeks are estimates (see ReplayResult). */
+  adjustedLegPoints?: number;
 }
 
 export interface TradeExitResult {
@@ -65,6 +67,17 @@ export interface TradeExitResult {
   fireTimestamp: string | null;
   /** Partial position closes from profitAction steps (if any). */
   partialCloses?: PartialClose[];
+  /** Points each delta trigger could not evaluate on this trade (a leg had no delta). */
+  skippedPoints?: Array<{ type: TriggerType; points: number }>;
+}
+
+/** Points a delta trigger could not evaluate, over the whole batch. */
+export interface BatchSkippedPoints {
+  type: TriggerType;
+  /** Skipped points summed over trades. */
+  points: number;
+  /** Trades with at least one skipped point. */
+  trades: number;
 }
 
 export interface TriggerAttribution {
@@ -128,6 +141,13 @@ export interface BatchExitResult {
   };
   /** Trades skipped due to replay errors (D-15). */
   skippedTrades?: Array<{ tradeIndex: number; dateOpened: string; error: string }>;
+  /**
+   * Points the delta triggers skipped because a leg had no delta. A trade counted
+   * here as "noTrigger" was not fully checked. Absent when nothing was skipped.
+   */
+  skippedPoints?: BatchSkippedPoints[];
+  /** Delta policies only: trades whose replay holds estimated in-the-money greeks. */
+  adjustedGreeksTrades?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -352,7 +372,7 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
       legGroups: legGroupsWithCost,
     });
 
-    const { firstToFire, partialCloses } = analysisResult.overall;
+    const { firstToFire, partialCloses, skippedPoints } = analysisResult.overall;
 
     // Candidate P&L: account for partial closes from profitAction steps
     let candidatePnl: number;
@@ -390,8 +410,28 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
       triggerFired,
       fireTimestamp,
       partialCloses: partialCloses && partialCloses.length > 0 ? partialCloses : undefined,
+      ...(skippedPoints ? { skippedPoints } : {}),
     };
   });
+
+  const skippedByType = new Map<TriggerType, BatchSkippedPoints>();
+  for (const trade of perTradeResults) {
+    const countedTypes = new Set<TriggerType>();
+    for (const { type, points } of trade.skippedPoints ?? []) {
+      const entry = skippedByType.get(type) ?? { type, points: 0, trades: 0 };
+      entry.points += points;
+      if (!countedTypes.has(type)) entry.trades++;
+      countedTypes.add(type);
+      skippedByType.set(type, entry);
+    }
+  }
+  const batchSkipped = [...skippedByType.values()];
+  const usesDelta = candidatePolicy.some(
+    (t) => t.type === "positionDelta" || t.type === "perLegDelta",
+  );
+  const adjustedGreeksTrades = usesDelta
+    ? trades.filter((t) => (t.adjustedLegPoints ?? 0) > 0).length
+    : 0;
 
   const aggregate = computeAggregateStats(perTradeResults);
   const triggerAttribution = computeTriggerAttribution(perTradeResults);
@@ -405,7 +445,15 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
   const summary =
     `Analyzed ${trades.length} trades: candidate win rate ${(aggregate.winRate * 100).toFixed(1)}%, ` +
     `total P&L $${aggregate.totalPnl.toFixed(2)} (delta $${aggregate.totalPnlDelta.toFixed(2)} vs baseline). ` +
-    topTriggerStr;
+    topTriggerStr +
+    (batchSkipped.length > 0
+      ? ` Points skipped (a leg had no delta): ${batchSkipped
+          .map((s) => `${s.type} ${s.points} on ${s.trades} trade(s)`)
+          .join(", ")}.`
+      : "") +
+    (adjustedGreeksTrades > 0
+      ? ` ${adjustedGreeksTrades} trade(s) use estimated deltas for in-the-money legs quoted below their lower bound.`
+      : "");
 
   return {
     aggregate,
@@ -413,5 +461,7 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
     perTrade: format === "summary" ? [] : perTradeResults,
     baselineMode,
     summary,
+    ...(batchSkipped.length > 0 ? { skippedPoints: batchSkipped } : {}),
+    ...(adjustedGreeksTrades > 0 ? { adjustedGreeksTrades } : {}),
   };
 }

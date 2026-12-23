@@ -434,3 +434,39 @@ describe("analyzeBatch with profitAction partial closes", () => {
     expect(tradeResult.triggerFired).toBe("noTrigger");
   });
 });
+
+describe("analyzeBatch skipped delta points", () => {
+  const noDelta = { delta: null, gamma: null, theta: null, vega: null, iv: null };
+  const withoutDeltas = buildPath(0, 300, 10).map((p) => ({ ...p, legGreeks: [noDelta, noDelta] }));
+  const policy: BatchExitConfig = {
+    candidatePolicy: [{ type: "positionDelta", threshold: 0.5 }],
+    baselineMode: "actual",
+    format: "summary",
+  };
+
+  test("reports how many points a delta trigger could not check, in the summary format too", () => {
+    const trades = [buildTradeInput(0, 100, withoutDeltas), buildTradeInput(1, 100, withoutDeltas)];
+    const result = analyzeBatch(trades, policy);
+    expect(result.skippedPoints).toEqual([{ type: "positionDelta", points: 20, trades: 2 }]);
+    expect(result.summary).toContain(
+      "Points skipped (a leg had no delta): positionDelta 20 on 2 trade(s).",
+    );
+    const full = analyzeBatch(trades, { ...policy, format: "full" });
+    expect(full.perTrade[0].skippedPoints).toEqual([{ type: "positionDelta", points: 10 }]);
+  });
+
+  test("counts trades with estimated greeks for a delta policy only", () => {
+    const trades = [{ ...buildTradeInput(0, 100, withoutDeltas), adjustedLegPoints: 3 }];
+    expect(analyzeBatch(trades, policy).adjustedGreeksTrades).toBe(1);
+    expect(analyzeBatch(trades, PROFIT_TARGET_CONFIG)).not.toHaveProperty("adjustedGreeksTrades");
+  });
+
+  test("adds nothing when no point was skipped", () => {
+    const result = analyzeBatch(
+      [buildTradeInput(0, 100, buildPath(0, 300, 10))],
+      PROFIT_TARGET_CONFIG,
+    );
+    expect(result).not.toHaveProperty("skippedPoints");
+    expect(result.summary).not.toContain("skipped");
+  });
+});

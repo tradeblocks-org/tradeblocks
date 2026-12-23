@@ -12,6 +12,7 @@ import type { QuoteRow } from "../market/stores/types.ts";
 import { isXnysSessionDate } from "../market/provenance/xnys-session-calendar.ts";
 import { computeLegGreeks, type GreeksResult } from "./black-scholes.ts";
 import { addMoney, fromMoney, legPnlMoney, type Money } from "./money.ts";
+import { OPTION_QUOTE_MID_GREEKS_GAMMA_SOURCE } from "./providers/thetadata/quote-mid-greeks.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -78,6 +79,18 @@ export interface ReplayResult {
   totalBars?: number; // Total minute bars before format filtering
   legs: ReplayLeg[]; // The legs that were replayed
   greeksWarning?: string | null; // D-12: warning when >50% of leg-timestamps have null greeks
+  riskFreeRate?: number; // decimal rate the leg IVs were solved with (decomposition must reprice with the same)
+  /**
+   * Underlying price the greeks use: "minute_open" on dates whose option quotes
+   * are known to be taken at the start of the minute, "bar_mark" (bid/ask mid or
+   * (high + low) / 2) otherwise, "mixed" when the replay holds both kinds of
+   * date, "daily_bar" when only daily underlying bars are stored.
+   */
+  spotBasis?: "minute_open" | "bar_mark" | "mixed" | "daily_bar";
+  /** Leg-minutes whose greeks are flagged `adjusted` (IV solved at the lower bound). */
+  adjustedLegPoints?: number;
+  /** What a reader of the greeks and marks needs to know about this replay's inputs. */
+  notes?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -120,6 +133,30 @@ export function markPrice(bar: Pick<BarRow, "high" | "low" | "bid" | "ask">): nu
  */
 export const SESSION_OPEN_CUTOFF = "09:32";
 
+/** Per-share margin above the European lower bound at which a below-bound mid is IV-solved. */
+export const IV_BOUND_EPSILON = 0.01;
+
+/**
+ * Largest gap below the lower bound that is still treated as timing noise
+ * between quote and spot: 0.05% of the spot (3 points at SPX 6000), at least
+ * $0.05. A mid further below is a bad quote or a bad spot, so it gets no IV.
+ */
+export const IV_BOUND_MAX_GAP_OF_SPOT = 0.0005;
+export const IV_BOUND_MAX_GAP_FLOOR = 0.05;
+
+/**
+ * Highest ask (per share) at which a quote with bid exactly 0 is still usable:
+ * a no-bid quote on a near-worthless contract (see {@link isUsableQuote}).
+ */
+export const NO_BID_MAX_ASK = 0.1;
+
+/**
+ * Highest mid (per share) of a leg's last two-sided quote after which a no-bid
+ * quote is believed. Above it the leg was worth something a moment ago, so a
+ * sudden bid 0 / ask 0.05 is as likely a broken row as a price.
+ */
+export const NO_BID_MAX_PRIOR_MID = 0.25;
+
 /**
  * Decide whether a minute quote row may enter a replay path.
  *
@@ -135,6 +172,17 @@ export const SESSION_OPEN_CUTOFF = "09:32";
  * Callers rely on the forward-fill in `computeStrategyPnlPath` to carry the
  * previous usable mark across the dropped minute.
  *
+ * One exception: a no-bid quote on a near-worthless contract (bid exactly 0,
+ * 0 < ask <= {@link NO_BID_MAX_ASK}) is usable and marks at ask/2. That is the
+ * normal two-sided market of a far out-of-the-money wing (e.g. a 0DTE SPX
+ * long call 100 points out, bid 0 / ask 0.05 all day); its value lies in
+ * [0, ask], so the mark error is at most ask/2 per share. Without it such a
+ * leg has no usable quote for the whole session and the entire trade cannot
+ * be replayed, which drops exactly the calm days from any replay-based study.
+ * The cap keeps the phantom-swing case above (bid 0 / ask 180) unusable.
+ * This check sees one row only; {@link usableLegQuotes} also compares a no-bid
+ * row with the leg's last two-sided price.
+ *
  * `timestamp` is "YYYY-MM-DD HH:MM" ET (or bare "HH:MM"); the comparison is
  * lexical on the "HH:MM" part, so any HH:MM[:SS] suffix normalises correctly.
  */
@@ -148,7 +196,69 @@ export function isUsableQuote(q: {
   if (time < SESSION_OPEN_CUTOFF) return false;
   const bidOk = typeof q.bid === "number" && Number.isFinite(q.bid) && q.bid > 0;
   const askOk = typeof q.ask === "number" && Number.isFinite(q.ask) && q.ask > 0;
-  return bidOk && askOk;
+  if (bidOk && askOk) return true;
+  return askOk && q.bid === 0 && (q.ask as number) <= NO_BID_MAX_ASK;
+}
+
+/**
+ * The rows of one leg, in time order, that may enter a replay path.
+ *
+ * Applies {@link isUsableQuote} and, for a no-bid row, one more condition: the
+ * leg's last usable two-sided quote had a mid of at most
+ * {@link NO_BID_MAX_PRIOR_MID}, or there was none yet. Otherwise a single
+ * bid 0 / ask 0.05 row on an in-the-money leg would mark it at $0.025 for that
+ * minute. Rejected rows are counted; the previous mark is carried over them.
+ */
+export function usableLegQuotes(rows: readonly QuoteRow[]): {
+  quotes: QuoteRow[];
+  rejectedNoBidRows: number;
+} {
+  const quotes: QuoteRow[] = [];
+  let rejectedNoBidRows = 0;
+  let lastTwoSidedMid: number | null = null;
+  for (const row of rows) {
+    if (!isUsableQuote(row)) continue;
+    if (row.bid > 0) {
+      lastTwoSidedMid = (row.bid + row.ask) / 2;
+    } else if (lastTwoSidedMid !== null && lastTwoSidedMid > NO_BID_MAX_PRIOR_MID) {
+      rejectedNoBidRows++;
+      continue;
+    }
+    quotes.push(row);
+  }
+  return { quotes, rejectedNoBidRows };
+}
+
+// ---------------------------------------------------------------------------
+// quoteMinuteTiming
+// ---------------------------------------------------------------------------
+
+/** When inside its minute a stored quote was taken. */
+export type QuoteMinuteTiming = "start" | "end" | "unknown";
+
+/**
+ * When inside the minute one contract's quotes for one date were taken, from
+ * the provenance stored with them.
+ *
+ * ThetaData's 1-minute quotes are snapshots at the start of the minute; Massive
+ * keeps the last quote of the minute, or the minute bar's close on lower tiers
+ * (`synth_close`). `source: "nbbo"` is written for both, so it decides nothing.
+ * Only greeks provenance names ThetaData, and not on every row, but a contract's
+ * date is always written by one provider in one go, so one row speaks for all.
+ * Anything else is "unknown", never assumed to be the start.
+ */
+export function quoteMinuteTiming(rows: readonly QuoteRow[]): QuoteMinuteTiming {
+  let start = false;
+  for (const row of rows) {
+    if (row.source === "synth_close" || row.greeks_source === "massive") return "end";
+    if (
+      row.greeks_source === "thetadata" ||
+      row.gamma_source === OPTION_QUOTE_MID_GREEKS_GAMMA_SOURCE
+    ) {
+      start = true;
+    }
+  }
+  return start ? "start" : "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +319,8 @@ function describeQuoteRows(rows: readonly QuoteRow[] | undefined): string {
   if (!rows || rows.length === 0) return "no quote rows in the local cache";
   return (
     `${rows.length} quote rows, none usable ` +
-    `(bid and ask must both be positive, at or after ${SESSION_OPEN_CUTOFF} ET)`
+    `(bid and ask must both be positive, or bid 0 with ask at most ${NO_BID_MAX_ASK}, ` +
+    `at or after ${SESSION_OPEN_CUTOFF} ET)`
   );
 }
 
@@ -224,17 +335,26 @@ function describeQuoteRows(rows: readonly QuoteRow[] | undefined): string {
 export function chooseLegQuotes(
   occTicker: string,
   quotesByOcc: ReadonlyMap<string, readonly QuoteRow[]>,
-): { occTicker: string; quotes: QuoteRow[] } | { unavailable: string } {
+): { occTicker: string; quotes: QuoteRow[]; rejectedNoBidRows?: number } | { unavailable: string } {
+  const choose = (ticker: string, rows: readonly QuoteRow[] | undefined) => {
+    const { quotes, rejectedNoBidRows } = usableLegQuotes(rows ?? []);
+    if (quotes.length === 0) return null;
+    return {
+      occTicker: ticker,
+      quotes,
+      ...(rejectedNoBidRows > 0 ? { rejectedNoBidRows } : {}),
+    };
+  };
   const own = quotesByOcc.get(occTicker);
-  const ownUsable = (own ?? []).filter(isUsableQuote);
-  if (ownUsable.length > 0) return { occTicker, quotes: ownUsable };
+  const ownChoice = choose(occTicker, own);
+  if (ownChoice) return ownChoice;
 
   const reason = `${occTicker}: ${describeQuoteRows(own)}`;
   const pm = spxPmSeries(occTicker);
   if (pm.kind === "pm-series") {
     const pmRows = quotesByOcc.get(pm.occTicker);
-    const pmUsable = (pmRows ?? []).filter(isUsableQuote);
-    if (pmUsable.length > 0) return { occTicker: pm.occTicker, quotes: pmUsable };
+    const pmChoice = choose(pm.occTicker, pmRows);
+    if (pmChoice) return pmChoice;
     return {
       unavailable:
         `${reason}; ${pm.occTicker}, the PM-settled contract listed for that expiration: ` +
@@ -626,13 +746,60 @@ export function computeStrategyPnlPath(
             const barMs = new Date(byy, bmm - 1, bdd).getTime() + (hh * 60 + min) * 60 * 1000;
             const dte = (expiryMs - barMs) / (1000 * 60 * 60 * 24);
 
+            if (dte <= 0 && dateStr === legCfg.expiryDate) {
+              // At expiration the leg is its intrinsic value: delta is +1/-1 in the
+              // money, 0 out of it (1/2 at the strike), the other greeks 0. No IV, so
+              // the decomposition's step into expiry keeps pricing it at intrinsic.
+              const itm =
+                legCfg.type === "C"
+                  ? Math.sign(underlyingPrice - legCfg.strike)
+                  : Math.sign(legCfg.strike - underlyingPrice);
+              const absDelta = itm > 0 ? 1 : itm < 0 ? 0 : 0.5;
+              const g: GreeksResult = {
+                delta: legCfg.type === "C" ? absDelta : -absDelta,
+                gamma: 0,
+                theta: 0,
+                vega: 0,
+                iv: null,
+              };
+              legGreeksArr.push(g);
+              allNull = false;
+              const weight = (legs[j].quantity * legs[j].multiplier) / 100;
+              netDelta += g.delta! * weight;
+              continue;
+            }
             if (dte <= 0) {
               legGreeksArr.push({ delta: null, gamma: null, theta: null, vega: null, iv: null });
               continue;
             }
 
+            // A mid below the European lower bound (intrinsic against the discounted
+            // spot/strike) has no implied volatility. It happens to in-the-money
+            // legs when spot and quote are a few seconds apart, and without an IV
+            // the decomposition books the leg's whole move as residual. For a small
+            // gap, solve the IV at the bound plus a cent and flag the leg; P&L keeps
+            // using the real mid. A mid far below the bound is not timing noise and
+            // stays without greeks. Same year length as computeLegGreeks, or the
+            // bound falls below the solver's own at longer expiries.
+            const tYears = dte / 365;
+            const discSpot = underlyingPrice * Math.exp(-greeksConfig.dividendYield * tYears);
+            const discStrike = legCfg.strike * Math.exp(-greeksConfig.riskFreeRate * tYears);
+            const lowerBound = Math.max(
+              0,
+              legCfg.type === "C" ? discSpot - discStrike : discStrike - discSpot,
+            );
+            const maxGap = Math.max(
+              IV_BOUND_MAX_GAP_FLOOR,
+              underlyingPrice * IV_BOUND_MAX_GAP_OF_SPOT,
+            );
+            if (lowerBound - legPrices[j] > maxGap) {
+              legGreeksArr.push({ delta: null, gamma: null, theta: null, vega: null, iv: null });
+              continue;
+            }
+            const adjust =
+              legPrices[j] > 0 && lowerBound > 0 && legPrices[j] < lowerBound + IV_BOUND_EPSILON;
             const g = computeLegGreeks(
-              legPrices[j],
+              adjust ? lowerBound + IV_BOUND_EPSILON : legPrices[j],
               underlyingPrice,
               legCfg.strike,
               dte,
@@ -640,6 +807,7 @@ export function computeStrategyPnlPath(
               greeksConfig.riskFreeRate,
               greeksConfig.dividendYield,
             );
+            if (adjust && g.delta !== null) g.adjusted = "lower_bound";
             legGreeksArr.push(g);
 
             if (g.delta !== null) {

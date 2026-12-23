@@ -324,6 +324,7 @@ export async function handleBatchExitAnalysis(
             pnlPath: replayResult.pnlPath,
             legs: replayResult.legs,
             entryCost: tradeEntryCost,
+            adjustedLegPoints: replayResult.adjustedLegPoints,
           },
         };
       } catch (err) {
