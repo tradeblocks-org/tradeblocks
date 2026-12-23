@@ -1423,3 +1423,70 @@ describe("delta triggers after a leg's expiry date", () => {
     expect(stats.skippedPoints).toBe(2);
   });
 });
+
+describe("positionDelta in a leg group", () => {
+  const legs: ReplayLeg[] = [
+    { occTicker: "SPXW260115P06000000", quantity: -1, entryPrice: 5, multiplier: 100 },
+    { occTicker: "SPXW260115P05900000", quantity: 1, entryPrice: 1, multiplier: 100 },
+  ];
+  const none: GreeksResult = { delta: null, gamma: null, theta: null, vega: null, iv: null };
+  const withDelta = (delta: number): GreeksResult => ({
+    delta,
+    gamma: 0.001,
+    theta: -0.1,
+    vega: 0.01,
+    iv: 0.3,
+  });
+  const groupResult = (
+    pnlPath: PnlPoint[],
+    trigger: Partial<ExitTriggerConfig>,
+    positionLegs = legs,
+    legIndices = [1],
+  ) =>
+    analyzeExitTriggers({
+      pnlPath,
+      legs: positionLegs,
+      triggers: [],
+      legGroups: [
+        {
+          label: "group",
+          legIndices,
+          triggers: [{ type: "positionDelta", threshold: 0, ...trigger }],
+        },
+      ],
+    }).legGroups![0].result;
+
+  it("skips a point where a leg outside the group has no delta", () => {
+    // The short put's IV failed at the first point, so netDelta holds the wing only.
+    const path = buildTestPath([0, -400], {
+      deltas: [-0.05, 0.9],
+      legGreeks: [
+        [none, withDelta(-0.05)],
+        [withDelta(-0.95), withDelta(-0.05)],
+      ],
+    });
+    const below = groupResult(path, { exitBelow: 0.1 });
+    expect(below.firstToFire).toBeNull();
+    expect(below.skippedPoints).toEqual([{ type: "positionDelta", points: 1 }]);
+    expect(below.summary).toContain("positionDelta 1 of 2");
+    expect(groupResult(path, { exitAbove: 0.5 }).firstToFire!.index).toBe(1);
+  });
+
+  it("does not read 0 for an expired group while a live leg has no delta", () => {
+    const calendar: ReplayLeg[] = [
+      { ...legs[0], occTicker: "SPXW260105P06000000" },
+      { ...legs[1], occTicker: "SPXW260112P06000000" },
+    ];
+    const at = (back: GreeksResult, deltas?: number[]) =>
+      groupResult(
+        buildTestPath([0], { startTime: "2026-01-06 09:32", deltas, legGreeks: [[none, back]] }),
+        { exitBelow: 0.1 },
+        calendar,
+        [0],
+      );
+    expect(at(none).firstToFire).toBeNull();
+    expect(at(none).skippedPoints).toEqual([{ type: "positionDelta", points: 1 }]);
+    // With the live leg priced, the expired one counts as 0 and the trigger runs.
+    expect(at(withDelta(-0.4), [-0.4]).firstToFire!.index).toBe(0);
+  });
+});
