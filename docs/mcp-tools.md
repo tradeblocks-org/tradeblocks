@@ -84,7 +84,7 @@ How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks
 - **No-bid quotes.** Bid 0 with an ask of at most $0.10 is the normal market of a
   near-worthless leg and is marked at half the ask, provided the leg's last
   two-sided quote had a mid of at most $0.25 or there was none yet. After a higher
-  price the row is not used, the last price is carried forward, and `notes` says
+  price the row is not used, the last price is carried forward, and the notes say
   how many rows this affected.
 - **Underlying price.** Quotes taken at the start of the minute are paired with the
   underlying minute bar's open. That is used only on dates where the stored
@@ -92,20 +92,36 @@ How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks
   quote-mid greeks). Massive quotes are the last of the minute and keep the bar's
   mark, `(high + low) / 2` without bid/ask. `source: "nbbo"` is written for both
   providers, so quotes without other provenance, including ThetaData bulk downloads
-  and archive imports, also keep the bar's mark, with an entry in `notes`.
-  `spotBasis` reports which price was used.
+  and archive imports, also keep the bar's mark, with a note.
 - **Rate.** Greeks use the bundled SOFR rate of the trade's open date
   (`riskFreeRate`).
 - **Mids below the lower bound.** An in-the-money leg quoted below its European
   lower bound by at most 0.05% of the underlying price (at least $0.05) gets its IV
-  solved at the bound. The leg is flagged `adjusted: "lower_bound"` and counted in
-  `adjustedLegPoints` and `notes`. A mid further below gets no greeks.
+  solved at the bound, so its greeks are estimates. A mid further below gets no
+  greeks.
 - **Expiry.** At 16:00 on its expiry date a leg has its intrinsic delta. After that
   date it counts as 0 in the delta triggers.
 - **Missing deltas.** A point where a live leg has no delta is skipped by
   `positionDelta` and `perLegDelta` and counted in `skippedPoints`, also in
-  `batch_exit_analysis`. "No trigger" with skipped points does not mean the
-  threshold was never crossed.
+  `batch_exit_analysis`. `positionDelta` in a leg group reads the whole position's
+  net delta, so it skips the point when any live leg has none, also one outside the
+  group. `batch_exit_analysis` does not report leg-group results. "No trigger" with
+  skipped points does not mean the threshold was never crossed.
+
+Not every tool returns these details:
+
+- `replay_trade`: the notes in `notes`, plus `spotBasis` (which underlying price was
+  used), `riskFreeRate`, `adjustedLegPoints` and `legGreeks[].adjusted` for estimated
+  greeks.
+- `analyze_exit_triggers`: the notes in `replayNotes`.
+- `decompose_greeks`: the notes in `replayNotes`, and `adjustedLegPoints`.
+- `batch_exit_analysis`: no notes. For a policy with delta triggers,
+  `adjustedGreeksTrades` counts the trades with estimated greeks.
+- `get_greeks_attribution`: no notes. In summary mode, `hint` says how many trades
+  have estimated greeks; instance mode does not report them.
+
+Unused no-bid rows and unknown quote timing are therefore not visible in the last
+two. Run `replay_trade` on a trade to see them.
 
 The separate offline `@tradeblocks/lib` calculation `replayBook` now accepts an
 optional per-member `sizingSchedule` (see
