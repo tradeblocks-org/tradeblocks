@@ -25,3 +25,4 @@ src/utils/iv-solver-worker.js.map
 # safety test (tests/unit/iv-solver-pool-exit.test.ts); removed in afterAll,
 # ignored here so a crashed run never leaves it tracked.
 src/utils/iv-solver-pool-exit-child.built.mjs
+tests/fixtures/http-error-child.built.mjs

@@ -14,7 +14,13 @@
 import { createServer, type Server } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import express, { type Express, type Request, type Response, type RequestHandler } from "express";
+import express, {
+  type ErrorRequestHandler,
+  type Express,
+  type Request,
+  type Response,
+  type RequestHandler,
+} from "express";
 import rateLimit from "express-rate-limit";
 import type { AuthConfig } from "./auth/config.ts";
 import { TradeBlocksAuthProvider } from "./auth/provider.ts";
@@ -132,6 +138,9 @@ export async function startHttpServer(
     res.status(202).send();
   });
 
+  // Must stay after every route
+  app.use(handleRequestError);
+
   const httpServer = createServer(app);
 
   return new Promise((resolve, reject) => {
@@ -143,6 +152,29 @@ export async function startHttpServer(
     });
   });
 }
+
+/**
+ * Answers a request that failed before or inside a route, keeping its contents
+ * out of the log. Express would log the whole error, which carries the raw body
+ * when parsing fails. The message is left out too: the JSON parser quotes the
+ * body in it.
+ */
+const handleRequestError: ErrorRequestHandler = (err, _req, res, _next) => {
+  const reported = Number(err?.status);
+  const status = reported === 413 ? 413 : reported >= 400 && reported < 500 ? 400 : 500;
+  console.error(`HTTP request error: ${status} ${err?.type ?? err?.name ?? "unknown"}`);
+
+  if (res.headersSent) {
+    res.destroy();
+    return;
+  }
+  const messages = {
+    400: "Bad request",
+    413: "Request body too large",
+    500: "Internal server error",
+  };
+  res.status(status).json({ error: messages[status] });
+};
 
 /**
  * Creates a request handler that instantiates fresh server+transport per request.
