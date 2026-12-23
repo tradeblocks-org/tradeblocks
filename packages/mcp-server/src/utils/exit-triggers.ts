@@ -189,6 +189,21 @@ function legDeltaAt(point: PnlPoint, legIndex: number, leg?: ReplayLeg): number 
   return point.legGreeks?.[legIndex]?.delta ?? (isExpired(point, leg) ? 0 : null);
 }
 
+/**
+ * Net delta of the whole position for positionDelta, or null when it is unknown.
+ * A leg without a delta makes it unknown: counting it as 0 would drop the leg (a
+ * missing in-the-money short leg hides the breach) or, with all legs missing,
+ * read 0 and fire an exitBelow. A leg past its expiry date is not missing: it is
+ * gone and counts as 0.
+ */
+function knownNetDelta(point: PnlPoint, legs: ReplayLeg[]): number | null {
+  if (point.legGreeks?.some((_, li) => legDeltaAt(point, li, legs[li]) == null)) return null;
+  if (point.netDelta != null) return point.netDelta;
+  const allExpired =
+    point.legGreeks != null && legs.length > 0 && legs.every((leg) => isExpired(point, leg));
+  return allExpired ? 0 : null;
+}
+
 function adjustLegDeltaForPosition(rawDelta: number, leg?: ReplayLeg): number {
   return leg != null && leg.quantity < 0 ? -rawDelta : rawDelta;
 }
@@ -336,12 +351,17 @@ export function evaluateProfitAction(
 /**
  * Evaluate a single trigger against the full P&L path.
  * Returns the first point where it fires, or null.
+ *
+ * For a leg group, `pnlPath` and `legs` hold the group only and `position` the
+ * whole position (same points): positionDelta always reads the whole position's
+ * net delta, so it needs every leg of it, not only the group's.
  */
 export function evaluateTrigger(
   trigger: ExitTriggerConfig,
   pnlPath: PnlPoint[],
   legs: ReplayLeg[],
   stats?: { skippedPoints: number },
+  position?: { pnlPath: PnlPoint[]; legs: ReplayLeg[] },
 ): TriggerFireEvent | null {
   if (pnlPath.length === 0) return null;
 
@@ -504,19 +524,10 @@ export function evaluateTrigger(
       }
 
       case "positionDelta": {
-        // A leg without a delta makes the net delta unknown. Counting it as 0
-        // would drop the leg (a missing in-the-money short leg hides the
-        // breach) or, with all legs missing, read 0 and fire an exitBelow.
-        // A leg past its expiry date is not missing: it is gone and counts as 0.
-        const netDelta =
-          point.netDelta ??
-          (point.legGreeks && legs.length > 0 && legs.every((leg) => isExpired(point, leg))
-            ? 0
-            : null);
-        if (
-          netDelta == null ||
-          point.legGreeks?.some((_, li) => legDeltaAt(point, li, legs[li]) == null)
-        ) {
+        const netDelta = position
+          ? knownNetDelta(position.pnlPath[i], position.legs)
+          : knownNetDelta(point, legs);
+        if (netDelta == null) {
           if (stats) stats.skippedPoints++;
           break;
         }
@@ -863,7 +874,7 @@ export function analyzeExitTriggers(config: {
       const groupSkipped: Array<{ type: TriggerType; points: number }> = [];
       for (const trigger of group.triggers) {
         const stats = { skippedPoints: 0 };
-        const event = evaluateTrigger(trigger, groupPath, groupLegs, stats);
+        const event = evaluateTrigger(trigger, groupPath, groupLegs, stats, { pnlPath, legs });
         if (event) groupFireEvents.push(event);
         if (stats.skippedPoints > 0) {
           groupSkipped.push({ type: trigger.type, points: stats.skippedPoints });
