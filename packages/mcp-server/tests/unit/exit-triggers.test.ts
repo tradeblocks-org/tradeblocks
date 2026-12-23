@@ -1285,3 +1285,64 @@ describe("profitAction with closeAllocationPct", () => {
     });
   });
 });
+
+describe("delta triggers with a leg that has no delta", () => {
+  const legs: ReplayLeg[] = [
+    { occTicker: "SPXW250115P06000000", quantity: -1, entryPrice: 5.0, multiplier: 100 },
+    { occTicker: "SPXW250115P05900000", quantity: 1, entryPrice: 1.0, multiplier: 100 },
+  ];
+  const noDelta: GreeksResult = { delta: null, gamma: null, theta: null, vega: null, iv: null };
+  const wing: GreeksResult = { delta: -0.05, gamma: 0.001, theta: -0.1, vega: 0.01, iv: 0.3 };
+
+  it("does not fire an exitBelow on a point whose net delta is unknown", () => {
+    // Old behaviour: null net delta read as 0, so exitBelow 0.1 fired at once.
+    const path = buildTestPath([0, -50, -100], {
+      legGreeks: [
+        [noDelta, noDelta],
+        [noDelta, noDelta],
+        [noDelta, noDelta],
+      ],
+    });
+    const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitBelow: 0.1 };
+    expect(evaluateTrigger(trigger, path, legs)).toBeNull();
+    const { overall } = analyzeExitTriggers({ pnlPath: path, legs, triggers: [trigger] });
+    expect(overall.skippedPoints).toEqual([{ type: "positionDelta", points: 3 }]);
+    expect(overall.summary).toContain("positionDelta 3 of 3");
+  });
+
+  it("skips a point where one leg has no delta instead of using the other legs alone", () => {
+    // The short put is deep in the money but its IV failed: the wing alone gives a
+    // net delta of -0.05, which would hide the breach of exitAbove 0.5.
+    const path = buildTestPath([0, -300, -400], {
+      deltas: [0.3, 0.05, 0.95],
+      legGreeks: [
+        [{ ...wing, delta: -0.35 }, wing],
+        [noDelta, wing],
+        [{ ...wing, delta: -1 }, wing],
+      ],
+    });
+    const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitAbove: 0.5 };
+    const stats = { skippedPoints: 0 };
+    const result = evaluateTrigger(trigger, path, legs, stats);
+    expect(result!.index).toBe(2);
+    expect(stats.skippedPoints).toBe(1);
+  });
+
+  it("perLegDelta does not read a missing leg delta as 0", () => {
+    const path = buildTestPath([0, -50], {
+      legGreeks: [
+        [noDelta, wing],
+        [noDelta, wing],
+      ],
+    });
+    const trigger: ExitTriggerConfig = {
+      type: "perLegDelta",
+      threshold: 0,
+      legIndex: 0,
+      exitBelow: 0.1,
+    };
+    const stats = { skippedPoints: 0 };
+    expect(evaluateTrigger(trigger, path, legs, stats)).toBeNull();
+    expect(stats.skippedPoints).toBe(2);
+  });
+});

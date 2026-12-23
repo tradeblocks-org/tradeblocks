@@ -93,6 +93,9 @@ export interface ExitTriggerResult {
     pnlDifference: number; // firstToFire.pnl - actualExit.pnl
   };
   partialCloses?: PartialClose[]; // Partial position closes from profitAction steps
+  // Delta triggers skip a point where a leg has no delta (IV not solvable, no spot);
+  // listed per trigger so a trigger that never fired is not read as "never breached".
+  skippedPoints?: Array<{ type: TriggerType; points: number }>;
   summary: string;
 }
 
@@ -318,6 +321,7 @@ export function evaluateTrigger(
   trigger: ExitTriggerConfig,
   pnlPath: PnlPoint[],
   legs: ReplayLeg[],
+  stats?: { skippedPoints: number },
 ): TriggerFireEvent | null {
   if (pnlPath.length === 0) return null;
 
@@ -480,7 +484,14 @@ export function evaluateTrigger(
       }
 
       case "positionDelta": {
-        const netDelta = point.netDelta ?? 0;
+        // A leg without a delta makes the net delta unknown. Counting it as 0
+        // would drop the leg (a missing in-the-money short leg hides the
+        // breach) or, with all legs missing, read 0 and fire an exitBelow.
+        const netDelta = point.netDelta;
+        if (netDelta == null || point.legGreeks?.some((g) => g?.delta == null)) {
+          if (stats) stats.skippedPoints++;
+          break;
+        }
         if (trigger.exitAbove != null) {
           if (netDelta > trigger.exitAbove) {
             fired = true;
@@ -503,7 +514,11 @@ export function evaluateTrigger(
         if (trigger.legIndex != null) {
           // Target a specific leg
           if (trigger.legIndex >= point.legGreeks.length) break;
-          const rawDelta = point.legGreeks[trigger.legIndex].delta ?? 0;
+          const rawDelta = point.legGreeks[trigger.legIndex]?.delta;
+          if (rawDelta == null) {
+            if (stats) stats.skippedPoints++;
+            break;
+          }
           const legDelta = adjustLegDeltaForPosition(rawDelta, legs[trigger.legIndex]);
           if (trigger.exitAbove != null) {
             if (legDelta > trigger.exitAbove) {
@@ -524,8 +539,12 @@ export function evaluateTrigger(
           }
         } else {
           // No legIndex — iterate all legs with abs() (backward compat)
+          if (point.legGreeks.some((g) => g?.delta == null)) {
+            if (stats) stats.skippedPoints++;
+          }
           for (let li = 0; li < point.legGreeks.length; li++) {
-            const rawDelta = point.legGreeks[li].delta ?? 0;
+            const rawDelta = point.legGreeks[li]?.delta;
+            if (rawDelta == null) continue;
             const legDelta = adjustLegDeltaForPosition(rawDelta, legs[li]);
             if (Math.abs(legDelta) >= threshold) {
               fired = true;
@@ -634,6 +653,15 @@ export function evaluateTrigger(
   return null;
 }
 
+function skippedSummary(
+  skipped: Array<{ type: TriggerType; points: number }>,
+  total: number,
+): string {
+  if (skipped.length === 0) return "";
+  const parts = skipped.map((s) => `${s.type} ${s.points} of ${total}`);
+  return ` Points skipped (a leg had no delta): ${parts.join(", ")}.`;
+}
+
 // ---------------------------------------------------------------------------
 // computeGroupPnl
 // ---------------------------------------------------------------------------
@@ -682,6 +710,7 @@ export function analyzeExitTriggers(config: {
 
   // Evaluate all triggers
   const fireEvents: TriggerFireEvent[] = [];
+  const skippedPoints: Array<{ type: TriggerType; points: number }> = [];
   let allPartialCloses: PartialClose[] = [];
   for (const trigger of triggers) {
     if (trigger.type === "profitAction") {
@@ -694,9 +723,13 @@ export function analyzeExitTriggers(config: {
         allPartialCloses = allPartialCloses.concat(paResult.partialCloses);
       }
     } else {
-      const event = evaluateTrigger(trigger, pnlPath, legs);
+      const stats = { skippedPoints: 0 };
+      const event = evaluateTrigger(trigger, pnlPath, legs, stats);
       if (event) {
         fireEvents.push(event);
+      }
+      if (stats.skippedPoints > 0) {
+        skippedPoints.push({ type: trigger.type, points: stats.skippedPoints });
       }
     }
   }
@@ -765,12 +798,14 @@ export function analyzeExitTriggers(config: {
       `${firstToFire.type} fired first at ${firstToFire.firedAt} (P&L $${firstToFire.pnlAtFire.toFixed(2)}). ` +
       `${fireEvents.length} trigger(s) fired total.`;
   }
+  summary += skippedSummary(skippedPoints, pnlPath.length);
 
   const overall: ExitTriggerResult = {
     triggers: fireEvents,
     firstToFire,
     actualExit,
     partialCloses: allPartialCloses.length > 0 ? allPartialCloses : undefined,
+    skippedPoints: skippedPoints.length > 0 ? skippedPoints : undefined,
     summary,
   };
 
@@ -794,9 +829,14 @@ export function analyzeExitTriggers(config: {
 
       // Evaluate per-group triggers
       const groupFireEvents: TriggerFireEvent[] = [];
+      const groupSkipped: Array<{ type: TriggerType; points: number }> = [];
       for (const trigger of group.triggers) {
-        const event = evaluateTrigger(trigger, groupPath, groupLegs);
+        const stats = { skippedPoints: 0 };
+        const event = evaluateTrigger(trigger, groupPath, groupLegs, stats);
         if (event) groupFireEvents.push(event);
+        if (stats.skippedPoints > 0) {
+          groupSkipped.push({ type: trigger.type, points: stats.skippedPoints });
+        }
       }
       groupFireEvents.sort((a, b) => a.index - b.index);
 
@@ -840,7 +880,8 @@ export function analyzeExitTriggers(config: {
           triggers: groupFireEvents,
           firstToFire: groupFirstToFire,
           actualExit: groupActualExit,
-          summary: groupSummary,
+          skippedPoints: groupSkipped.length > 0 ? groupSkipped : undefined,
+          summary: groupSummary + skippedSummary(groupSkipped, pnlPath.length),
         },
         groupPnl: groupPnlArr,
       };
