@@ -522,7 +522,7 @@ export async function handleDecomposeGreeks(
     underlyingPrices: underlyingPrices.size > 0 ? underlyingPrices : undefined,
     legGroups: legGroupDefs,
     legPricingInputs,
-    riskFreeRate: 0.045,
+    riskFreeRate: replayResult.riskFreeRate ?? 0.045,
     dividendYield: divYield,
   });
 
