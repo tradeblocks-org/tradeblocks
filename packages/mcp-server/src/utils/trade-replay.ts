@@ -79,6 +79,8 @@ export interface ReplayResult {
   legs: ReplayLeg[]; // The legs that were replayed
   greeksWarning?: string | null; // D-12: warning when >50% of leg-timestamps have null greeks
   riskFreeRate?: number; // decimal rate the leg IVs were solved with (decomposition must reprice with the same)
+  /** What a reader of the greeks and marks needs to know about this replay's inputs. */
+  notes?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +133,13 @@ export const IV_BOUND_EPSILON = 0.01;
 export const NO_BID_MAX_ASK = 0.1;
 
 /**
+ * Highest mid (per share) of a leg's last two-sided quote after which a no-bid
+ * quote is believed. Above it the leg was worth something a moment ago, so a
+ * sudden bid 0 / ask 0.05 is as likely a broken row as a price.
+ */
+export const NO_BID_MAX_PRIOR_MID = 0.25;
+
+/**
  * Decide whether a minute quote row may enter a replay path.
  *
  * Drops rows timestamped before {@link SESSION_OPEN_CUTOFF} and rows where
@@ -153,6 +162,8 @@ export const NO_BID_MAX_ASK = 0.1;
  * leg has no usable quote for the whole session and the entire trade cannot
  * be replayed, which drops exactly the calm days from any replay-based study.
  * The cap keeps the phantom-swing case above (bid 0 / ask 180) unusable.
+ * This check sees one row only; {@link usableLegQuotes} also compares a no-bid
+ * row with the leg's last two-sided price.
  *
  * `timestamp` is "YYYY-MM-DD HH:MM" ET (or bare "HH:MM"); the comparison is
  * lexical on the "HH:MM" part, so any HH:MM[:SS] suffix normalises correctly.
@@ -169,6 +180,35 @@ export function isUsableQuote(q: {
   const askOk = typeof q.ask === "number" && Number.isFinite(q.ask) && q.ask > 0;
   if (bidOk && askOk) return true;
   return askOk && q.bid === 0 && (q.ask as number) <= NO_BID_MAX_ASK;
+}
+
+/**
+ * The rows of one leg, in time order, that may enter a replay path.
+ *
+ * Applies {@link isUsableQuote} and, for a no-bid row, one more condition: the
+ * leg's last usable two-sided quote had a mid of at most
+ * {@link NO_BID_MAX_PRIOR_MID}, or there was none yet. Otherwise a single
+ * bid 0 / ask 0.05 row on an in-the-money leg would mark it at $0.025 for that
+ * minute. Rejected rows are counted; the previous mark is carried over them.
+ */
+export function usableLegQuotes(rows: readonly QuoteRow[]): {
+  quotes: QuoteRow[];
+  rejectedNoBidRows: number;
+} {
+  const quotes: QuoteRow[] = [];
+  let rejectedNoBidRows = 0;
+  let lastTwoSidedMid: number | null = null;
+  for (const row of rows) {
+    if (!isUsableQuote(row)) continue;
+    if (row.bid > 0) {
+      lastTwoSidedMid = (row.bid + row.ask) / 2;
+    } else if (lastTwoSidedMid !== null && lastTwoSidedMid > NO_BID_MAX_PRIOR_MID) {
+      rejectedNoBidRows++;
+      continue;
+    }
+    quotes.push(row);
+  }
+  return { quotes, rejectedNoBidRows };
 }
 
 // ---------------------------------------------------------------------------
@@ -245,17 +285,26 @@ function describeQuoteRows(rows: readonly QuoteRow[] | undefined): string {
 export function chooseLegQuotes(
   occTicker: string,
   quotesByOcc: ReadonlyMap<string, readonly QuoteRow[]>,
-): { occTicker: string; quotes: QuoteRow[] } | { unavailable: string } {
+): { occTicker: string; quotes: QuoteRow[]; rejectedNoBidRows?: number } | { unavailable: string } {
+  const choose = (ticker: string, rows: readonly QuoteRow[] | undefined) => {
+    const { quotes, rejectedNoBidRows } = usableLegQuotes(rows ?? []);
+    if (quotes.length === 0) return null;
+    return {
+      occTicker: ticker,
+      quotes,
+      ...(rejectedNoBidRows > 0 ? { rejectedNoBidRows } : {}),
+    };
+  };
   const own = quotesByOcc.get(occTicker);
-  const ownUsable = (own ?? []).filter(isUsableQuote);
-  if (ownUsable.length > 0) return { occTicker, quotes: ownUsable };
+  const ownChoice = choose(occTicker, own);
+  if (ownChoice) return ownChoice;
 
   const reason = `${occTicker}: ${describeQuoteRows(own)}`;
   const pm = spxPmSeries(occTicker);
   if (pm.kind === "pm-series") {
     const pmRows = quotesByOcc.get(pm.occTicker);
-    const pmUsable = (pmRows ?? []).filter(isUsableQuote);
-    if (pmUsable.length > 0) return { occTicker: pm.occTicker, quotes: pmUsable };
+    const pmChoice = choose(pm.occTicker, pmRows);
+    if (pmChoice) return pmChoice;
     return {
       unavailable:
         `${reason}; ${pm.occTicker}, the PM-settled contract listed for that expiration: ` +

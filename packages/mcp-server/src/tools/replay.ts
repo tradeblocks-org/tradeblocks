@@ -26,6 +26,7 @@ import {
   chooseLegQuotes,
   ooLegOccTicker,
   spxPmSeries,
+  NO_BID_MAX_PRIOR_MID,
   type ReplayLeg,
   type ReplayResult,
   type GreeksConfig,
@@ -387,10 +388,12 @@ export async function handleReplayTrade(
   // A leg without usable quotes empties the whole path (computeStrategyPnlPath
   // needs a mark for every leg), which used to come back as a zero MFE/MAE/P&L
   // that looked like a result. The replay refuses and names the legs instead.
-  // Quote sanity (isUsableQuote): opening-rotation rows (before 09:32 ET) and
-  // rows with a non-positive bid or ask are dropped; computeStrategyPnlPath
-  // forward-fills the previous mark across the gap.
+  // Quote sanity (usableLegQuotes): opening-rotation rows (before 09:32 ET) and
+  // rows with a non-positive bid or ask are dropped, except a no-bid row on a
+  // near-worthless leg; computeStrategyPnlPath forward-fills the previous mark
+  // across the gap.
   const unavailable: string[] = [];
+  const notes: string[] = [];
   const barsByLeg: BarRow[][] = [];
   replayLegs = replayLegs.map((leg, i) => {
     const choice = chooseLegQuotes(leg.occTicker, quotesByOcc);
@@ -398,6 +401,13 @@ export async function handleReplayTrade(
       unavailable.push(`leg ${i + 1} ${choice.unavailable}`);
       barsByLeg.push([]);
       return leg;
+    }
+    if (choice.rejectedNoBidRows) {
+      notes.push(
+        `Leg ${i + 1} ${choice.occTicker}: ${choice.rejectedNoBidRows} no-bid quote(s) not used ` +
+          `because the leg's last two-sided price was above ${NO_BID_MAX_PRIOR_MID}; that ` +
+          "price is carried forward and may be stale.",
+      );
     }
     barsByLeg.push(
       choice.quotes.map((q) => {
@@ -657,6 +667,7 @@ export async function handleReplayTrade(
     legs: replayLegs,
     greeksWarning,
     ...(greeksConfig ? { riskFreeRate: greeksConfig.riskFreeRate } : {}),
+    ...(notes.length > 0 ? { notes } : {}),
   };
 }
 

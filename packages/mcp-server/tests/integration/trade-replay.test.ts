@@ -914,6 +914,28 @@ describe("replay_trade integration", () => {
       expect(replay.pnlPath.length).toBeGreaterThan(0);
     });
 
+    test("a broken no-bid row on an in-the-money leg carries the last price and is reported", async () => {
+      await seedOptionQuotes("SPY250117C00475000", "SPY", SPY_475C_BARS);
+      const row = (time: string, bid: number, ask: number): QuoteRow => ({
+        occ_ticker: "SPY250117C00470000",
+        timestamp: `2025-01-17 ${time}`,
+        bid,
+        ask,
+      });
+      await stores.quote.writeQuotes("SPY", "2025-01-17", [
+        row("09:32", 4.9, 5.1),
+        row("09:33", 0, 0.05),
+        row("09:34", 5.1, 5.3),
+      ]);
+      const replay = await replaySpySpread();
+      expect(replay.pnlPath.map((p) => p.legPrices[0])).toEqual(
+        [5, 5, 5.2].map((v) => expect.closeTo(v, 10)),
+      );
+      expect(replay.notes).toEqual([
+        expect.stringMatching(/^Leg 1 SPY250117C00470000: 1 no-bid quote\(s\) not used/),
+      ]);
+    });
+
     test("the greeks spot is the minute bar's open, time-aligned with the quote snapshot", async () => {
       await seedOptionQuotes("SPY250117C00470000", "SPY", SPY_470C_BARS);
       await seedOptionQuotes("SPY250117C00475000", "SPY", SPY_475C_BARS);

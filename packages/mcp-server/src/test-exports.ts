@@ -293,6 +293,8 @@ export {
   isUsableQuote,
   SESSION_OPEN_CUTOFF,
   NO_BID_MAX_ASK,
+  NO_BID_MAX_PRIOR_MID,
+  usableLegQuotes,
   isPossibleSpxAmMonthlyExpiry,
   spxPmSeries,
   chooseLegQuotes,

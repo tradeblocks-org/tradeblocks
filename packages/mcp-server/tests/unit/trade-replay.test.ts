@@ -7,6 +7,7 @@ import {
   markPrice,
   isUsableQuote,
   NO_BID_MAX_ASK,
+  usableLegQuotes,
   SESSION_OPEN_CUTOFF,
   isPossibleSpxAmMonthlyExpiry,
   spxPmSeries,
@@ -957,5 +958,31 @@ describe("below-bound mid", () => {
     expect(path[0].legPrices[0]).toBe(8);
     expect(path[0].legGreeks?.[0]?.iv).toEqual(expect.any(Number));
     expect(path[0].legGreeks?.[0]?.iv).toBeGreaterThan(0);
+  });
+});
+
+describe("usableLegQuotes", () => {
+  const row = (time: string, bid: number, ask: number): QuoteRow => ({
+    occ_ticker: "SPXW251124P06800000",
+    timestamp: `2025-11-24 ${time}`,
+    bid,
+    ask,
+  });
+
+  test("a no-bid row right after a real price is a broken row, not a price", () => {
+    const rows = [row("10:00", 29, 31), row("10:01", 0, 0.05), row("10:02", 30, 32)];
+    expect(usableLegQuotes(rows)).toEqual({ quotes: [rows[0], rows[2]], rejectedNoBidRows: 1 });
+  });
+
+  test("a no-bid row is a price after a small two-sided price or without any", () => {
+    const decaying = [row("10:00", 0.05, 0.1), row("10:01", 0, 0.05), row("10:02", 0, 0.05)];
+    expect(usableLegQuotes(decaying)).toEqual({ quotes: decaying, rejectedNoBidRows: 0 });
+    const neverBid = [row("10:00", 0, 0.05), row("10:01", 0, 0.1)];
+    expect(usableLegQuotes(neverBid)).toEqual({ quotes: neverBid, rejectedNoBidRows: 0 });
+  });
+
+  test("an opening-rotation quote is not the last two-sided price", () => {
+    const rows = [row("09:31", 4, 6), row("09:32", 0, 0.05)];
+    expect(usableLegQuotes(rows)).toEqual({ quotes: [rows[1]], rejectedNoBidRows: 0 });
   });
 });
