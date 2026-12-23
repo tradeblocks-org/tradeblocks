@@ -128,6 +128,28 @@ describe("explicit-leg entry and close clock boundaries", () => {
     return tool.handler(parsed);
   }
 
+  test("a clock that is not HH:MM is refused by both replay tools, not ignored", async () => {
+    const args = { legs: [BASE_LEG], open_date: TRADE_DATE, close_date: TRADE_DATE };
+    const triggers = [{ type: "stopLoss", threshold: 200 }];
+    for (const clock of ["9:35", "banana", "99:99", "10:02:99"]) {
+      for (const field of ["open_time", "close_time"]) {
+        const call = { ...args, [field]: clock };
+        await expect(callRegisteredTool("replay_trade", call)).rejects.toThrow("expected HH:MM");
+        await expect(
+          callRegisteredTool("analyze_exit_triggers", { ...call, triggers }),
+        ).rejects.toThrow("expected HH:MM");
+      }
+    }
+    // The stop at 10:03 is after the close and must not fire.
+    const closed = await callRegisteredTool("analyze_exit_triggers", {
+      ...args,
+      open_time: "10:00",
+      close_time: "10:02:30",
+      triggers,
+    });
+    expect(closed.content[0].text).toContain("No triggers fired across 3 data points.");
+  });
+
   test("pre-entry stop loss fires when open_time is omitted (with clockNote) and does not fire once open_time is supplied", async () => {
     const unclocked = await callRegisteredTool("analyze_exit_triggers", {
       legs: [BASE_LEG],
@@ -226,7 +248,6 @@ describe("explicit-leg entry and close clock boundaries", () => {
         multiplier: 100,
         format: "full",
         close_at: "trade",
-        skip_quotes: false,
       },
       testDir,
       stores,
@@ -279,7 +300,6 @@ describe("explicit-leg entry and close clock boundaries", () => {
           multiplier: 100,
           format: "full",
           close_at: "trade",
-          skip_quotes: false,
         },
         testDir,
         stores,
@@ -312,7 +332,6 @@ describe("explicit-leg entry and close clock boundaries", () => {
           multiplier: 100,
           format: "full",
           close_at: "trade",
-          skip_quotes: false,
         },
         testDir,
         stores,

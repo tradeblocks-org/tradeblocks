@@ -14,12 +14,21 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import { handleReplayTrade } from "./replay.ts";
-import { exitTriggerSchema } from "./shared/exit-trigger-schema.ts";
+import {
+  calendarDate,
+  checkAgainstPosition,
+  exitTimestamp,
+  exitTriggerSchema,
+  legGroupSchema,
+  refuseDatesOfBlockTrade,
+  tradeClock,
+} from "./shared/exit-input-gate.ts";
 import type { MarketStores } from "../market/stores/index.ts";
 import {
   analyzeExitTriggers,
   type ExitTriggerConfig,
   type LegGroupConfig,
+  type LegGroupResult,
 } from "../utils/exit-triggers.ts";
 import { decomposeGreeks, type LegGroupDef } from "../utils/greeks-decomposition.ts";
 import { markPrice } from "../utils/trade-replay.ts";
@@ -44,13 +53,20 @@ const legSchema = z.object({
 
 export const analyzeExitTriggersSchema = z.object({
   // Replay inputs (same shape as replay_trade)
-  legs: z.array(legSchema).optional(),
+  legs: z
+    .array(
+      z.strictObject({
+        ...legSchema.shape,
+        expiry: calendarDate,
+        quantity: legSchema.shape.quantity.refine((n) => n !== 0, "a leg needs a quantity"),
+      }),
+    )
+    .optional(),
   block_id: z.string().optional(),
-  trade_index: z.number().optional(),
-  open_date: z.string().optional(),
-  close_date: z.string().optional(),
-  open_time: z
-    .string()
+  trade_index: z.number().int().min(0).optional(),
+  open_date: calendarDate.optional(),
+  close_date: calendarDate.optional(),
+  open_time: tradeClock
     .optional()
     .describe(
       "Trade entry time HH:MM ET. The P&L path starts at the first bar at or after this time " +
@@ -58,8 +74,7 @@ export const analyzeExitTriggersSchema = z.object({
         "open_date, with clockNote disclosing the omitted clock); auto-resolved from the " +
         "tradelog's time_opened in tradelog mode.",
     ),
-  close_time: z
-    .string()
+  close_time: tradeClock
     .optional()
     .describe(
       "Trade close time HH:MM ET. The P&L path ends at the last bar at or before this time " +
@@ -67,30 +82,26 @@ export const analyzeExitTriggersSchema = z.object({
         "close_date, with clockNote disclosing the omitted clock); auto-resolved from the " +
         "tradelog's time_closed in tradelog mode.",
     ),
-  multiplier: z.number().default(100),
+  multiplier: z.number().positive().default(100),
 
   triggers: z.array(exitTriggerSchema).describe("Exit triggers to evaluate against the P&L path"),
 
-  actual_exit_timestamp: z
-    .string()
+  actual_exit_timestamp: exitTimestamp
     .optional()
-    .describe("Actual exit time for comparison (format: YYYY-MM-DD HH:MM)"),
+    .describe(
+      "Actual exit time YYYY-MM-DD HH:MM for comparison with the first trigger that fired. " +
+        "Compared at the last point at or before it.",
+    ),
 
   leg_groups: z
-    .array(
-      z.object({
-        label: z.string(),
-        leg_indices: z.array(z.number()),
-        triggers: z.array(exitTriggerSchema),
-      }),
-    )
+    .array(legGroupSchema)
     .optional()
     .describe("Per-leg-group exit triggers for multi-structure strategies"),
 
   format: z
     .enum(["summary", "full"])
     .default("summary")
-    .describe("'summary' omits per-step trigger states, 'full' includes all fire events"),
+    .describe("Accepted for compatibility: both values return the same, complete response"),
 });
 
 // ---------------------------------------------------------------------------
@@ -120,10 +131,6 @@ export const decomposeGreeksSchema = z.object({
     .enum(["summary", "full"])
     .default("summary")
     .describe("'summary' shows ranked factors, 'full' includes per-step contributions"),
-  skip_quotes: z
-    .boolean()
-    .default(false)
-    .describe("Skip NBBO quote enrichment for option bars. Faster, but lower precision."),
 });
 
 // ---------------------------------------------------------------------------
@@ -153,8 +160,7 @@ function extractUnderlyingTicker(occTicker: string): string {
  * served from the local store, with a daily-aggregate fallback when
  * minute bars are absent (same pattern used in replay.ts for underlying
  * fetches). An empty map on cache miss is the silent-empty contract —
- * callers treat absent data as "trigger inactive" rather than as an
- * error.
+ * the trigger engine counts the points it could not evaluate.
  */
 async function fetchPriceMap(
   stores: MarketStores,
@@ -251,16 +257,7 @@ export async function handleAnalyzeExitTriggers(
     leg_groups,
   } = params;
 
-  for (const group of leg_groups ?? []) {
-    for (const { legIndex } of group.triggers) {
-      if (legIndex !== undefined && !group.leg_indices.includes(legIndex)) {
-        throw new Error(
-          `leg group "${group.label}": legIndex ${legIndex} is not one of its leg_indices ` +
-            `[${group.leg_indices.join(", ")}]. legIndex counts the position's legs, not the group's.`,
-        );
-      }
-    }
-  }
+  refuseDatesOfBlockTrade(params);
 
   // 1. Run replay to get full P&L path with greeks
   const replayResult = await handleReplayTrade(
@@ -275,7 +272,6 @@ export async function handleAnalyzeExitTriggers(
       multiplier,
       format: "full",
       close_at: "trade",
-      skip_quotes: false,
     },
     baseDir,
     stores,
@@ -284,15 +280,6 @@ export async function handleAnalyzeExitTriggers(
 
   const pnlPath = replayResult.pnlPath;
   const replayLegs = replayResult.legs;
-
-  for (const { legIndex } of [...triggers, ...(leg_groups ?? []).flatMap((g) => g.triggers)]) {
-    if (legIndex !== undefined && legIndex >= replayLegs.length) {
-      throw new Error(
-        `legIndex ${legIndex} does not exist: the position has ${replayLegs.length} leg(s), ` +
-          `numbered from 0.`,
-      );
-    }
-  }
 
   let entryCostMoney: Money = 0;
   for (const leg of replayLegs) {
@@ -303,6 +290,16 @@ export async function handleAnalyzeExitTriggers(
     );
   }
   const entryCost = fromMoney(entryCostMoney);
+
+  checkAgainstPosition(
+    {
+      legs: replayLegs,
+      firstPoint: pnlPath[0].timestamp,
+      lastPoint: pnlPath[pnlPath.length - 1].timestamp,
+      entryCost,
+    },
+    { triggers, legGroups: leg_groups, actualExit: actual_exit_timestamp },
+  );
 
   // 2. Determine date range from replay path
   const firstDate = pnlPath[0].timestamp.slice(0, 10);
@@ -396,7 +393,6 @@ export async function handleDecomposeGreeks(
     multiplier,
     leg_groups,
     format,
-    skip_quotes,
   } = params;
 
   // 1. Run replay to get full P&L path with greeks
@@ -410,7 +406,6 @@ export async function handleDecomposeGreeks(
       multiplier,
       format: "full",
       close_at: "trade",
-      skip_quotes,
     },
     baseDir,
     stores,
@@ -499,6 +494,8 @@ export async function handleDecomposeGreeks(
 // Tool registration
 // ---------------------------------------------------------------------------
 
+const groupText = (group: LegGroupResult): string => `Leg group ${group.result.summary}`;
+
 export function registerExitAnalysisTools(
   server: McpServer,
   baseDir: string,
@@ -515,17 +512,19 @@ export function registerExitAnalysisTools(
         "In explicit-leg mode, pass optional open_time and close_time (HH:MM ET) to bound the " +
         "evaluation window; when either is omitted, full open_date/close_date bars are screened " +
         "and disclosed in clockNote. " +
-        "Reads VIX/VIX9D/underlying bars from SpotStore (cache only); triggers that need " +
-        "missing data are silently skipped. Use the data-pipeline tools to backfill cache.",
+        "Reads VIX/VIX9D/underlying bars from SpotStore (cache only); use the data-pipeline " +
+        "tools to backfill cache. checks lists, per trigger, how many points were evaluated out of " +
+        "how many: notChecked or partlyChecked does not mean that the trigger did not fire.",
       inputSchema: analyzeExitTriggersSchema,
     },
     async (params) => {
       try {
         const result = await handleAnalyzeExitTriggers(params, baseDir, stores);
 
-        const summary = result.clockNote
-          ? `${result.overall.summary} Note: ${result.clockNote}`
-          : result.overall.summary;
+        // Each group's summary says what fired and what was not checked in that group.
+        const parts = [result.overall.summary, ...(result.legGroups ?? []).map(groupText)];
+        if (result.clockNote) parts.push(`Note: ${result.clockNote}`);
+        const summary = parts.join(" ");
         return createToolOutput(summary, result);
       } catch (error) {
         return {

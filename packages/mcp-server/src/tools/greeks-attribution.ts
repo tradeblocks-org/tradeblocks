@@ -84,12 +84,6 @@ export const getGreeksAttributionSchema = z.object({
     .describe(
       "Trade index (required for instance mode). Use get_block_info to find trade indices.",
     ),
-  skip_quotes: z
-    .boolean()
-    .default(true)
-    .describe(
-      "Use cached bar data only (fast). Set false to fetch NBBO quotes for higher precision.",
-    ),
   detailed: z
     .boolean()
     .default(false)
@@ -173,7 +167,7 @@ export function assessPrecision(
   if (residualPct > 25) {
     return {
       precision: "low",
-      hint: `Residual is ${Math.round(residualPct)}%. Re-run with skip_quotes=false for NBBO-based pricing.`,
+      hint: `Residual is ${Math.round(residualPct)}%. Check the stored option quotes and underlying bars for these dates.`,
     };
   }
   return { precision: "high" };
@@ -189,37 +183,26 @@ export async function handleGetGreeksAttribution(
   stores: MarketStores,
   injectedConn?: import("@duckdb/node-api").DuckDBConnection,
 ): Promise<AttributionSummaryResult | AttributionInstanceResult> {
-  const { block_id, mode, trade_index, skip_quotes, detailed, strategy } = params;
+  const { block_id, mode, trade_index, detailed, strategy } = params;
+  if (mode === "summary" && trade_index != null) {
+    throw new Error("trade_index applies to instance mode only");
+  }
+  if (mode === "instance" && strategy != null) {
+    throw new Error("strategy applies to summary mode only; instance mode selects by trade_index");
+  }
 
   if (mode === "instance") {
     if (trade_index == null) {
       throw new Error("trade_index is required for instance mode");
     }
-    return handleInstanceMode(
-      block_id,
-      trade_index,
-      skip_quotes,
-      detailed,
-      baseDir,
-      stores,
-      injectedConn,
-    );
+    return handleInstanceMode(block_id, trade_index, detailed, baseDir, stores, injectedConn);
   }
 
-  return handleSummaryMode(
-    block_id,
-    skip_quotes,
-    detailed,
-    strategy,
-    baseDir,
-    stores,
-    injectedConn,
-  );
+  return handleSummaryMode(block_id, detailed, strategy, baseDir, stores, injectedConn);
 }
 
 async function handleSummaryMode(
   block_id: string,
-  skip_quotes: boolean,
   detailed: boolean,
   strategy: string | undefined,
   baseDir: string,
@@ -279,7 +262,6 @@ async function handleSummaryMode(
             trade_index: trade.tradeIndex,
             format: "summary",
             multiplier: 100,
-            skip_quotes,
           },
           baseDir,
           stores,
@@ -354,9 +336,7 @@ async function handleSummaryMode(
     hints.push(
       `Execution edge is ${Math.round(edgeRatio)}x the actual P&L — ` +
         `mark-to-market pricing may be based on sparse or low-quality data. ` +
-        (skip_quotes
-          ? `Re-run with skip_quotes=false for NBBO-based marks.`
-          : `Consider whether intraday bar coverage is sufficient for this date range.`),
+        `Consider whether intraday bar coverage is sufficient for this date range.`,
     );
   }
 
@@ -378,7 +358,6 @@ async function handleSummaryMode(
 async function handleInstanceMode(
   block_id: string,
   trade_index: number,
-  skip_quotes: boolean,
   detailed: boolean,
   baseDir: string,
   stores: MarketStores,
@@ -408,7 +387,6 @@ async function handleInstanceMode(
       trade_index,
       format: "full",
       multiplier: 100,
-      skip_quotes,
     },
     baseDir,
     stores,
@@ -526,8 +504,7 @@ export function registerGreeksAttributionTools(
       description:
         "Decompose a block's P&L into Greek components (delta, gamma, theta, vega). " +
         "Summary mode: attribution percentages across all trades — reveals what drives the strategy. " +
-        "Instance mode: per-bar (minute) Greek P&L time-series for a single trade, each step labelled with its bar timestamp. " +
-        "Use skip_quotes=true (default) for fast analysis, false for NBBO-precision.",
+        "Instance mode: per-bar (minute) Greek P&L time-series for a single trade, each step labelled with its bar timestamp.",
       inputSchema: getGreeksAttributionSchema,
     },
     async (params) => {

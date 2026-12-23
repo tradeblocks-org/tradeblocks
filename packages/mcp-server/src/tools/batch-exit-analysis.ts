@@ -16,7 +16,12 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getConnection } from "../db/connection.ts";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import { handleReplayTrade } from "./replay.ts";
-import { exitTriggerSchema } from "./shared/exit-trigger-schema.ts";
+import {
+  batchExitTriggerSchema,
+  calendarDate,
+  checkAgainstPosition,
+  noLegGroups,
+} from "./shared/exit-input-gate.ts";
 import {
   analyzeBatch,
   type TradeInput,
@@ -64,34 +69,27 @@ export const batchExitAnalysisSchema = z.object({
 
   strategy: z
     .string()
+    .min(1)
     .optional()
     .describe("Filter trades by strategy name (case-insensitive ILIKE)"),
 
   date_range: z
-    .object({
-      from: z.iso
-        .date("expected a calendar date YYYY-MM-DD")
-        .optional()
-        .describe("Start date YYYY-MM-DD"),
-      to: z.iso
-        .date("expected a calendar date YYYY-MM-DD")
-        .optional()
-        .describe("End date YYYY-MM-DD"),
+    .strictObject({
+      from: calendarDate.optional().describe("Start date YYYY-MM-DD"),
+      to: calendarDate.optional().describe("End date YYYY-MM-DD"),
     })
     .optional()
     .describe("Filter trades by date range"),
 
   candidate_policy: z
-    .array(exitTriggerSchema)
-    .describe("Candidate exit policy triggers to evaluate -- same schema as analyze_exit_triggers"),
-
-  leg_groups: z
-    .unknown()
-    .optional()
+    .array(batchExitTriggerSchema)
     .describe(
-      "Not supported here: a call that sets it is refused. Use analyze_exit_triggers on one " +
-        "trade at a time for leg-group triggers.",
+      "Candidate exit policy triggers to evaluate -- same schema as analyze_exit_triggers, except " +
+        "that underlyingPriceMove, vixMove, vix9dMove, vix9dVixRatio and dteExit are refused and " +
+        "ditExit counts from each trade's own open date.",
     ),
+
+  leg_groups: noLegGroups,
 
   baseline_mode: z
     .enum(["actual", "holdToEnd"])
@@ -102,6 +100,7 @@ export const batchExitAnalysisSchema = z.object({
 
   limit: z
     .number()
+    .int()
     .min(1)
     .max(200)
     .default(50)
@@ -111,7 +110,7 @@ export const batchExitAnalysisSchema = z.object({
 
   max_pl: z.number().optional().describe("Only include trades with actual P&L <= this value"),
 
-  multiplier: z.number().default(100).describe("Contract multiplier (default 100)"),
+  multiplier: z.number().positive().default(100).describe("Contract multiplier (default 100)"),
 
   format: z
     .enum(["summary", "full"])
@@ -136,7 +135,6 @@ export async function handleBatchExitAnalysis(
     strategy,
     date_range,
     candidate_policy,
-    leg_groups,
     baseline_mode,
     limit,
     min_pl,
@@ -144,13 +142,6 @@ export async function handleBatchExitAnalysis(
     multiplier,
     format,
   } = params;
-
-  if (leg_groups !== undefined) {
-    throw new Error(
-      "leg_groups is not supported by batch_exit_analysis, which evaluates candidate_policy on " +
-        "the whole position only. Use analyze_exit_triggers with leg_groups on one trade at a time.",
-    );
-  }
 
   // 1. Query trades from DuckDB with deterministic ROW_NUMBER ordering
   const conn = injectedConn ?? (await getConnection(baseDir));
@@ -245,7 +236,6 @@ export async function handleBatchExitAnalysis(
             multiplier,
             format: "full",
             close_at: "trade",
-            skip_quotes: false,
           },
           baseDir,
           stores,
@@ -261,6 +251,18 @@ export async function handleBatchExitAnalysis(
           );
         }
         const tradeEntryCost = fromMoney(tradeEntryCostMoney);
+
+        // A trade that cannot answer the policy is listed in skippedTrades, not counted.
+        const { pnlPath } = replayResult;
+        checkAgainstPosition(
+          {
+            legs: replayResult.legs,
+            firstPoint: pnlPath[0].timestamp,
+            lastPoint: pnlPath[pnlPath.length - 1].timestamp,
+            entryCost: tradeEntryCost,
+          },
+          { triggers: candidate_policy },
+        );
 
         return {
           ok: true,
@@ -302,7 +304,7 @@ export async function handleBatchExitAnalysis(
 
   // 3. Build BatchExitConfig
   const config: BatchExitConfig = {
-    candidatePolicy: candidate_policy,
+    candidatePolicy: candidate_policy.map((t) => ({ ...t, multiplier })),
     baselineMode: baseline_mode,
     format,
   };
@@ -314,7 +316,7 @@ export async function handleBatchExitAnalysis(
   if (skippedTrades.length > 0) {
     result.summary = result.summary.replace(
       /^Analyzed (\d+) trades/,
-      `Analyzed ${tradeInputs.length} trades (${skippedTrades.length} skipped due to replay errors)`,
+      `Analyzed ${tradeInputs.length} trades (${skippedTrades.length} skipped, see skippedTrades)`,
     );
     result.skippedTrades = skippedTrades;
   }
@@ -357,9 +359,11 @@ export function registerBatchExitAnalysisTools(
         "and returns aggregate statistics (win rate, profit factor, drawdown, and a legacy " +
         "nonannualized trade-P&L signal-to-noise value in sharpeRatio). That legacy field is not " +
         "comparable to the daily-return Sharpe from get_statistics. Includes per-trigger attribution. " +
-        "Leg-group triggers (leg_groups) are refused; use analyze_exit_triggers for those. " +
+        "Leg-group triggers (leg_groups), underlying and VIX price triggers and dteExit are " +
+        "refused; use analyze_exit_triggers for those. " +
         "Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); " +
-        "trades with missing data are skipped. Use the data-pipeline tools to backfill cache, " +
+        "trades with missing data, or that cannot answer the policy (a leg it names is missing), are listed in skippedTrades and " +
+        "not counted. Use the data-pipeline tools to backfill cache, " +
         "and strategy profiles to iterate on exit rules. Confirm a surviving exit policy in a native Option Omega backtest.",
       inputSchema: batchExitAnalysisSchema,
     },

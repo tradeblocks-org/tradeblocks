@@ -313,7 +313,7 @@ describe("replay_trade integration", () => {
     // and option_quote_minutes (for the 470C option leg) directly into the
     // in-memory DuckDB. No provider fetch is issued at all — the path is
     // fully store-backed end-to-end.
-    test("decompose_greeks reuses replay underlying prices and honors skip_quotes", async () => {
+    test("decompose_greeks reuses replay underlying prices without provider calls", async () => {
       process.env.MASSIVE_DATA_TIER = "quotes";
 
       // Seed SPY underlying bars (greeks underlying-price map source).
@@ -352,7 +352,6 @@ describe("replay_trade integration", () => {
           open_date: "2025-01-17",
           close_date: "2025-01-17",
           multiplier: 100,
-          skip_quotes: true,
         },
         dataDir,
         stores,
@@ -642,7 +641,6 @@ describe("replay_trade integration", () => {
           multiplier: 100,
           format,
           close_at: "trade",
-          skip_quotes: false,
         },
         "/tmp/test-replay",
         stores,
@@ -1033,7 +1031,7 @@ describe("replay_trade integration", () => {
       expect(replay.adjustedLegPoints).toBe(3);
       expect(replay.notes).toEqual([note]);
       const decomposed = await handleDecomposeGreeks(
-        { ...args, format: "summary", skip_quotes: false },
+        { ...args, format: "summary" },
         "/tmp/test-replay",
         stores,
         conn,
@@ -1047,6 +1045,48 @@ describe("replay_trade integration", () => {
         conn,
       );
       expect(exits.replayNotes).toEqual([note]);
+    });
+
+    test("inputs that the chosen mode does not use are refused", async () => {
+      const args = { multiplier: 100, format: "full" as const };
+      const run = (extra: Record<string, unknown>) =>
+        handleReplayTrade({ ...args, ...extra }, "/tmp/test-replay", stores, conn);
+      await expect(
+        run({
+          legs: spyCallSpread,
+          open_date: "2025-01-17",
+          close_date: "2025-01-17",
+          block_id: "b",
+          trade_index: 0,
+        }),
+      ).rejects.toThrow("Give either legs or block_id + trade_index, not both");
+      await expect(run({ block_id: "b", trade_index: 0, open_time: "10:00" })).rejects.toThrow(
+        "open_time and close_time apply to explicit legs only",
+      );
+    });
+
+    test("batch ditExit reads the open date stored with the trade", async () => {
+      await seedOptionQuotes("SPY250117C00470000", "SPY", SPY_470C_BARS);
+      await conn.run(`
+        INSERT INTO trades.trade_data
+          (block_id, date_opened, date_closed, legs, premium, num_contracts, pl, ticker)
+        VALUES ('dit-block', '2025-01-15', '2025-01-17', 'SPY 470C', 5.0, 1, 50.0, 'SPY')
+      `);
+      const fired = async (threshold: number) =>
+        (
+          await handleBatchExitAnalysis(
+            batchExitAnalysisSchema.parse({
+              block_id: "dit-block",
+              candidate_policy: [{ type: "ditExit", threshold }],
+              format: "full",
+            }),
+            "/tmp/test-replay",
+            stores,
+            conn,
+          )
+        ).perTrade.map((t) => t.triggerFired);
+      expect(await fired(2)).toEqual(["ditExit"]);
+      expect(await fired(3)).toEqual(["noTrigger"]);
     });
 
     test("a quote-read failure is surfaced, not read as missing data", async () => {
@@ -1099,12 +1139,7 @@ describe("replay_trade integration", () => {
         ),
       ).rejects.toThrow(missingLeg);
       await expect(
-        handleDecomposeGreeks(
-          { ...replayInputs, skip_quotes: false },
-          "/tmp/test-replay",
-          stores,
-          conn,
-        ),
+        handleDecomposeGreeks({ ...replayInputs }, "/tmp/test-replay", stores, conn),
       ).rejects.toThrow(missingLeg);
 
       // Batch: the quoted trade is analyzed, the unquoted one is skipped with

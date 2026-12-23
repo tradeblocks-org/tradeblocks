@@ -461,6 +461,13 @@ describe("analyzeBatch skipped delta points", () => {
     expect(analyzeBatch(trades, PROFIT_TARGET_CONFIG)).not.toHaveProperty("adjustedGreeksTrades");
   });
 
+  test("does not say that no trigger fired when none was given", () => {
+    const trades = [buildTradeInput(0, 100, buildPath(0, 300, 10))];
+    const { summary } = analyzeBatch(trades, { ...policy, candidatePolicy: [] });
+    expect(summary).toContain("No triggers were given.");
+    expect(summary).not.toContain("no trigger fired");
+  });
+
   test("adds nothing when no point was skipped", () => {
     const result = analyzeBatch(
       [buildTradeInput(0, 100, buildPath(0, 300, 10))],

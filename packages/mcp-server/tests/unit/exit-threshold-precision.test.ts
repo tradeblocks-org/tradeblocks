@@ -325,32 +325,20 @@ describe("money outside the exact representable range is refused", () => {
   });
 });
 
-describe("the published schema still accepts what it always accepted", () => {
-  // A previous round validated every monetary-looking field on every monetary
-  // trigger AT THE SCHEMA, including fields the evaluator ignores. That refused
-  // requests this tool had always accepted — a compatibility break on a published
-  // package. The schema now carries no money constraint at all; refusal happens
-  // where the money is actually formed, so an ignored field cannot cause one.
-  function parse(trigger: Record<string, unknown>) {
-    return analyzeExitTriggersSchema.safeParse({
+describe("the published schema", () => {
+  const parse = (trigger: Record<string, unknown>) =>
+    analyzeExitTriggersSchema.safeParse({
       block_id: "test-block",
       trade_index: 0,
       triggers: [trigger],
-    });
-  }
+    }).success;
 
-  it("accepts a profit target carrying an unused trail amount", () => {
-    expect(parse({ type: "profitTarget", threshold: 200, trailAmount: 1e-12 }).success).toBe(true);
-  });
-
-  it("accepts a stop loss carrying unused steps", () => {
-    expect(
-      parse({ type: "stopLoss", threshold: 200, steps: [{ armAt: 1e-12, stopAt: 1e-12 }] }).success,
-    ).toBe(true);
-  });
-
-  it("still accepts an ordinary request", () => {
-    expect(parse({ type: "stopLoss", threshold: 250 }).success).toBe(true);
+  it("refuses a field the trigger does not use, and accepts an ordinary request", () => {
+    expect(parse({ type: "profitTarget", threshold: 200, trailAmount: 100 })).toBe(false);
+    expect(parse({ type: "stopLoss", threshold: 200, steps: [{ armAt: 1, stopAt: 1 }] })).toBe(
+      false,
+    );
+    expect(parse({ type: "stopLoss", threshold: 250 })).toBe(true);
   });
 });
 
