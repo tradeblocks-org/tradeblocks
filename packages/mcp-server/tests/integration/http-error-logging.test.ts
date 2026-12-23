@@ -26,10 +26,11 @@ const FORM_TYPE = "application/x-www-form-urlencoded";
 
 let child: ChildProcess;
 let baseUrl: string;
+let openUrl: string;
 let stderr = "";
 
 async function post(path: string, contentType: string, body: string) {
-  const response = await fetch(`${baseUrl}${path}`, {
+  const response = await fetch(new URL(path, baseUrl), {
     method: "POST",
     headers: { "content-type": contentType },
     body,
@@ -66,13 +67,14 @@ beforeAll(async () => {
     stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
   child.stderr!.on("data", (chunk) => (stderr += chunk.toString()));
-  const [port] = await Promise.race([
+  const [[port, openPort]] = await Promise.race([
     once(child, "message"),
     once(child, "exit").then(() => {
       throw new Error(`server exited early:\n${stderr}`);
     }),
   ]);
   baseUrl = `http://127.0.0.1:${port}`;
+  openUrl = `http://127.0.0.1:${openPort}`;
 });
 
 afterAll(async () => {
@@ -114,12 +116,28 @@ it("answers 400 for an unsupported charset, which the parser's message quotes", 
   expect(log).toBe("HTTP request error: 400 charset.unsupported\n");
 });
 
-it("answers 500 when a route throws", async () => {
-  // The login route reads a parsed body, and a text body is never parsed.
-  const { status, text, log } = await postAndReadLog("/login", "text/plain", SENTINEL);
+it("answers 400 for a login body that is neither JSON nor a form", async () => {
+  const { status, text } = await post("/login", "text/plain", SENTINEL);
+  expect(status).toBe(400);
+  expect(text).toBe('{"error":"Bad request"}');
+});
+
+it("answers 500 when a route throws, and logs where", async () => {
+  const login = { username: "tester", password: "test-password", redirect_uri: SENTINEL };
+  const { status, text, log } = await postAndReadLog("/login", JSON_TYPE, JSON.stringify(login));
   expect(status).toBe(500);
   expect(text).toBe('{"error":"Internal server error"}');
-  expect(log).toBe("HTTP request error: 500 TypeError\n");
+  expect(log).toMatch(/^HTTP request error: 500 TypeError\n(    at .+\n)+$/);
+  expect(log).toContain("handleLogin");
+});
+
+it("logs where an MCP request failed, without the error message", async () => {
+  const { status, text, log } = await postAndReadLog(`${openUrl}/mcp`, JSON_TYPE, "{}");
+  expect(status).toBe(500);
+  expect(JSON.parse(text).error).toEqual({ code: -32603, message: "Internal server error" });
+  expect(log).toMatch(/^MCP request error: RangeError\n(    at .+\n)+$/);
+  expect(log).toContain("failingFactory");
+  expect(log).not.toContain(SENTINEL);
 });
 
 it("still serves well-formed requests, and no request left the sentinel in the log", async () => {

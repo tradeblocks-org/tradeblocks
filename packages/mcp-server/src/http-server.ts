@@ -81,6 +81,11 @@ export async function startHttpServer(
 
     // Custom login route for credential form submission
     app.post("/login", loginLimiter, (req: Request, res: Response) => {
+      // Set only when the body was JSON or a form
+      if (!req.body) {
+        res.status(400).json({ error: "Bad request" });
+        return;
+      }
       const result = provider.handleLogin(req.body);
       if ("error" in result) {
         // Re-render login page with error message
@@ -154,6 +159,18 @@ export async function startHttpServer(
 }
 
 /**
+ * Names an error and where it was thrown, without its message. A stack that does
+ * not go straight from the message to its frames is left out.
+ */
+function errorLocation(err: unknown): string {
+  if (!(err instanceof Error)) return "unknown";
+  const { name, message, stack = "" } = err;
+  const start = stack.indexOf(message);
+  const frames = start < 0 ? "" : stack.slice(start + message.length);
+  return frames.startsWith("\n    at ") ? name + frames : name;
+}
+
+/**
  * Answers a request that failed before or inside a route, keeping its contents
  * out of the log. Express would log the whole error, which carries the raw body
  * when parsing fails. The message is left out too: the JSON parser quotes the
@@ -162,7 +179,9 @@ export async function startHttpServer(
 const handleRequestError: ErrorRequestHandler = (err, _req, res, _next) => {
   const reported = Number(err?.status);
   const status = reported === 413 ? 413 : reported >= 400 && reported < 500 ? 400 : 500;
-  console.error(`HTTP request error: ${status} ${err?.type ?? err?.name ?? "unknown"}`);
+  console.error(
+    `HTTP request error: ${status} ${status === 500 ? errorLocation(err) : (err?.type ?? err?.name)}`,
+  );
 
   if (res.headersSent) {
     res.destroy();
@@ -196,7 +215,7 @@ function handleMcpRequest(serverFactory: ServerFactory) {
       await server.connect(transport);
       await transport.handleRequest(req, res, req.body);
     } catch (error) {
-      console.error("MCP request error:", error);
+      console.error(`MCP request error: ${errorLocation(error)}`);
       if (!res.headersSent) {
         res.status(500).json({
           jsonrpc: "2.0",
