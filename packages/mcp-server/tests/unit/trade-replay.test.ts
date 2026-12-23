@@ -8,6 +8,7 @@ import {
   isUsableQuote,
   NO_BID_MAX_ASK,
   usableLegQuotes,
+  quoteMinuteTiming,
   SESSION_OPEN_CUTOFF,
   isPossibleSpxAmMonthlyExpiry,
   spxPmSeries,
@@ -961,6 +962,94 @@ describe("below-bound mid", () => {
   });
 });
 
+describe("lower-bound adjustment limits", () => {
+  const RATE = 0.045;
+  const YIELD = 0.015;
+  const greeksFor = (o: {
+    type: "C" | "P";
+    strike: number;
+    spot: number;
+    mid: number;
+    expiry: string;
+  }) => {
+    const occTicker = `SPXW${o.expiry.slice(2).replaceAll("-", "")}${o.type}${String(o.strike * 1000).padStart(8, "0")}`;
+    const ts = "2025-01-15 15:00";
+    const [point] = computeStrategyPnlPath(
+      [{ occTicker, quantity: 1, entryPrice: 1, multiplier: 100 }],
+      [
+        [
+          {
+            ticker: occTicker,
+            date: "2025-01-15",
+            time: "15:00",
+            open: o.mid,
+            high: o.mid,
+            low: o.mid,
+            close: o.mid,
+            volume: 0,
+          },
+        ],
+      ],
+      {
+        underlyingPrices: new Map([[ts, o.spot]]),
+        sortedTimestamps: [ts],
+        legs: [{ strike: o.strike, type: o.type, expiryDate: o.expiry }],
+        riskFreeRate: RATE,
+        dividendYield: YIELD,
+      },
+    );
+    return point;
+  };
+
+  test("a mid far below the bound gets no greeks instead of a confident delta", () => {
+    const point = greeksFor({
+      type: "P",
+      strike: 6000,
+      spot: 5900,
+      mid: 0.025,
+      expiry: "2025-01-15",
+    });
+    expect(point.legGreeks?.[0]).toEqual({
+      delta: null,
+      gamma: null,
+      theta: null,
+      vega: null,
+      iv: null,
+    });
+    expect(point.netDelta).toBeNull();
+  });
+
+  test("the gap limit is 0.05% of the spot", () => {
+    const at = (mid: number) =>
+      greeksFor({ type: "P", strike: 6000, spot: 5990, mid, expiry: "2025-01-15" }).legGreeks![0];
+    expect(at(7.1).delta).toEqual(expect.any(Number)); // 2.9 below, limit 2.995
+    expect(at(6.9).delta).toBeNull();
+  });
+
+  test("an adjusted leg is flagged, a normally priced one is not", () => {
+    const at = (mid: number) =>
+      greeksFor({ type: "P", strike: 6000, spot: 5990, mid, expiry: "2025-01-15" }).legGreeks![0];
+    expect(at(8).adjusted).toBe("lower_bound");
+    expect(at(12)).not.toHaveProperty("adjusted");
+  });
+
+  test.each([
+    [7, "2025-01-22"],
+    [30, "2025-02-14"],
+    [90, "2025-04-15"],
+    [180, "2025-07-14"],
+    [365, "2026-01-15"],
+  ])("the bound matches the solver's own at %i days", (days, expiry) => {
+    const t = (days + 1 / 24) / 365;
+    const bound = 6000 * Math.exp(-YIELD * t) - 5000 * Math.exp(-RATE * t);
+    const g = greeksFor({ type: "C", strike: 5000, spot: 6000, mid: bound - 0.5, expiry })
+      .legGreeks![0];
+    expect(g.iv).toEqual(expect.any(Number));
+    expect(g.delta).toBeGreaterThan(0.95);
+    expect(g.adjusted).toBe("lower_bound");
+  });
+});
+
 describe("usableLegQuotes", () => {
   const row = (time: string, bid: number, ask: number): QuoteRow => ({
     occ_ticker: "SPXW251124P06800000",
@@ -984,5 +1073,41 @@ describe("usableLegQuotes", () => {
   test("an opening-rotation quote is not the last two-sided price", () => {
     const rows = [row("09:31", 4, 6), row("09:32", 0, 0.05)];
     expect(usableLegQuotes(rows)).toEqual({ quotes: [rows[1]], rejectedNoBidRows: 0 });
+  });
+});
+
+describe("quoteMinuteTiming", () => {
+  const row = (extra: Partial<QuoteRow>): QuoteRow => ({
+    occ_ticker: "SPXW251124P06800000",
+    timestamp: "2025-11-24 10:00",
+    bid: 1,
+    ask: 1.2,
+    ...extra,
+  });
+
+  test("only provenance that names ThetaData counts as start of the minute", () => {
+    expect(quoteMinuteTiming([row({ source: "nbbo", greeks_source: "thetadata" })])).toBe("start");
+    expect(
+      quoteMinuteTiming([
+        row({ greeks_source: "computed", gamma_source: "computed_thetadata_quote_mid_sofr_q0" }),
+      ]),
+    ).toBe("start");
+    // One row names the provider for the contract's whole date.
+    expect(
+      quoteMinuteTiming([
+        row({ source: "nbbo", greeks_source: "computed" }),
+        row({ source: "nbbo", greeks_source: "thetadata" }),
+      ]),
+    ).toBe("start");
+  });
+
+  test("Massive minute closes are end of the minute; an nbbo label alone is unknown", () => {
+    expect(quoteMinuteTiming([row({ source: "synth_close", greeks_source: "computed" })])).toBe(
+      "end",
+    );
+    expect(quoteMinuteTiming([row({ greeks_source: "massive" })])).toBe("end");
+    expect(quoteMinuteTiming([row({ source: "nbbo", greeks_source: "computed" })])).toBe("unknown");
+    expect(quoteMinuteTiming([row({})])).toBe("unknown");
+    expect(quoteMinuteTiming([])).toBe("unknown");
   });
 });

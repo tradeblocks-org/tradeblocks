@@ -28,6 +28,11 @@ export interface GreeksResult {
   vega: number | null; // per 1% IV move
   iv: number | null; // annualized implied volatility (0-N, not percentage)
   model?: "bs" | "bachelier"; // which pricing model was used; undefined if IV solve failed
+  /**
+   * Set by the replay when the quoted mid lay just below the option's lower
+   * bound and the IV was solved at the bound instead: the greeks are an estimate.
+   */
+  adjusted?: "lower_bound";
 }
 
 // --- Internal helpers (exported for Bachelier model and testing) ---

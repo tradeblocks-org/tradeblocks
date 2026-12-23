@@ -917,4 +917,28 @@ describe("step into expiration", () => {
     expect(Math.abs(residual.totalPnl)).toBeLessThan(50);
     expect(delta.totalPnl).toBeGreaterThan(400);
   });
+
+  test("a leg whose next bar is after its expiry date is not repriced with that day's spot", () => {
+    // Front leg of a calendar, no 16:00 bar: its mark is carried into the next
+    // day, on which the underlying gapped. The gap is not this leg's P&L.
+    const greeks = { delta: -0.5, gamma: 0.01, theta: -1, vega: 0.1, iv: 0.1 };
+    const result = decomposeGreeks({
+      pnlPath: [
+        point("2025-01-15 15:59", 0, { legPrices: [10.05], legGreeks: [greeks] }),
+        point("2025-01-16 09:32", 0, {
+          legPrices: [10.05],
+          legGreeks: [{ delta: null, gamma: null, theta: null, vega: null, iv: null }],
+        }),
+      ],
+      legs: [leg(1)],
+      underlyingPrices: new Map([
+        ["2025-01-15 15:59", 5990],
+        ["2025-01-16 09:32", 5900],
+      ]),
+      legPricingInputs: [{ strike: 6000, type: "P", expiryDate: "2025-01-15" }],
+      riskFreeRate: 0.045,
+      dividendYield: 0.015,
+    });
+    for (const factor of result.factors) expect(factor.totalPnl).toBeCloseTo(0, 10);
+  });
 });

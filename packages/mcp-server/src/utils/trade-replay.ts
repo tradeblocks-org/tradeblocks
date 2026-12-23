@@ -12,6 +12,7 @@ import type { QuoteRow } from "../market/stores/types.ts";
 import { isXnysSessionDate } from "../market/provenance/xnys-session-calendar.ts";
 import { computeLegGreeks, type GreeksResult } from "./black-scholes.ts";
 import { addMoney, fromMoney, legPnlMoney, type Money } from "./money.ts";
+import { OPTION_QUOTE_MID_GREEKS_GAMMA_SOURCE } from "./providers/thetadata/quote-mid-greeks.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -79,6 +80,15 @@ export interface ReplayResult {
   legs: ReplayLeg[]; // The legs that were replayed
   greeksWarning?: string | null; // D-12: warning when >50% of leg-timestamps have null greeks
   riskFreeRate?: number; // decimal rate the leg IVs were solved with (decomposition must reprice with the same)
+  /**
+   * Underlying price the greeks use: "minute_open" on dates whose option quotes
+   * are known to be taken at the start of the minute, "bar_mark" (bid/ask mid or
+   * (high + low) / 2) otherwise, "mixed" when the replay holds both kinds of
+   * date, "daily_bar" when only daily underlying bars are stored.
+   */
+  spotBasis?: "minute_open" | "bar_mark" | "mixed" | "daily_bar";
+  /** Leg-minutes whose greeks are flagged `adjusted` (IV solved at the lower bound). */
+  adjustedLegPoints?: number;
   /** What a reader of the greeks and marks needs to know about this replay's inputs. */
   notes?: string[];
 }
@@ -125,6 +135,14 @@ export const SESSION_OPEN_CUTOFF = "09:32";
 
 /** Per-share margin above the European lower bound at which a below-bound mid is IV-solved. */
 export const IV_BOUND_EPSILON = 0.01;
+
+/**
+ * Largest gap below the lower bound that is still treated as timing noise
+ * between quote and spot: 0.05% of the spot (3 points at SPX 6000), at least
+ * $0.05. A mid further below is a bad quote or a bad spot, so it gets no IV.
+ */
+export const IV_BOUND_MAX_GAP_OF_SPOT = 0.0005;
+export const IV_BOUND_MAX_GAP_FLOOR = 0.05;
 
 /**
  * Highest ask (per share) at which a quote with bid exactly 0 is still usable:
@@ -209,6 +227,38 @@ export function usableLegQuotes(rows: readonly QuoteRow[]): {
     quotes.push(row);
   }
   return { quotes, rejectedNoBidRows };
+}
+
+// ---------------------------------------------------------------------------
+// quoteMinuteTiming
+// ---------------------------------------------------------------------------
+
+/** When inside its minute a stored quote was taken. */
+export type QuoteMinuteTiming = "start" | "end" | "unknown";
+
+/**
+ * When inside the minute one contract's quotes for one date were taken, from
+ * the provenance stored with them.
+ *
+ * ThetaData's 1-minute quotes are snapshots at the start of the minute; Massive
+ * keeps the last quote of the minute, or the minute bar's close on lower tiers
+ * (`synth_close`). `source: "nbbo"` is written for both, so it decides nothing.
+ * Only greeks provenance names ThetaData, and not on every row, but a contract's
+ * date is always written by one provider in one go, so one row speaks for all.
+ * Anything else is "unknown", never assumed to be the start.
+ */
+export function quoteMinuteTiming(rows: readonly QuoteRow[]): QuoteMinuteTiming {
+  let start = false;
+  for (const row of rows) {
+    if (row.source === "synth_close" || row.greeks_source === "massive") return "end";
+    if (
+      row.greeks_source === "thetadata" ||
+      row.gamma_source === OPTION_QUOTE_MID_GREEKS_GAMMA_SOURCE
+    ) {
+      start = true;
+    }
+  }
+  return start ? "start" : "unknown";
 }
 
 // ---------------------------------------------------------------------------
@@ -726,21 +776,30 @@ export function computeStrategyPnlPath(
             // A mid below the European lower bound (intrinsic against the discounted
             // spot/strike) has no implied volatility. It happens to in-the-money
             // legs when spot and quote are a few seconds apart, and without an IV
-            // the decomposition books the leg's whole move as residual. Solve the IV
-            // at the bound plus a cent instead; P&L keeps using the real mid.
-            const tYears = dte / 365.25;
+            // the decomposition books the leg's whole move as residual. For a small
+            // gap, solve the IV at the bound plus a cent and flag the leg; P&L keeps
+            // using the real mid. A mid far below the bound is not timing noise and
+            // stays without greeks. Same year length as computeLegGreeks, or the
+            // bound falls below the solver's own at longer expiries.
+            const tYears = dte / 365;
             const discSpot = underlyingPrice * Math.exp(-greeksConfig.dividendYield * tYears);
             const discStrike = legCfg.strike * Math.exp(-greeksConfig.riskFreeRate * tYears);
             const lowerBound = Math.max(
               0,
               legCfg.type === "C" ? discSpot - discStrike : discStrike - discSpot,
             );
-            const priceForIv =
-              legPrices[j] > 0 && lowerBound > 0 && legPrices[j] < lowerBound + IV_BOUND_EPSILON
-                ? lowerBound + IV_BOUND_EPSILON
-                : legPrices[j];
+            const maxGap = Math.max(
+              IV_BOUND_MAX_GAP_FLOOR,
+              underlyingPrice * IV_BOUND_MAX_GAP_OF_SPOT,
+            );
+            if (lowerBound - legPrices[j] > maxGap) {
+              legGreeksArr.push({ delta: null, gamma: null, theta: null, vega: null, iv: null });
+              continue;
+            }
+            const adjust =
+              legPrices[j] > 0 && lowerBound > 0 && legPrices[j] < lowerBound + IV_BOUND_EPSILON;
             const g = computeLegGreeks(
-              priceForIv,
+              adjust ? lowerBound + IV_BOUND_EPSILON : legPrices[j],
               underlyingPrice,
               legCfg.strike,
               dte,
@@ -748,6 +807,7 @@ export function computeStrategyPnlPath(
               greeksConfig.riskFreeRate,
               greeksConfig.dividendYield,
             );
+            if (adjust && g.delta !== null) g.adjusted = "lower_bound";
             legGreeksArr.push(g);
 
             if (g.delta !== null) {

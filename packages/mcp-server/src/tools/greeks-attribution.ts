@@ -260,6 +260,7 @@ async function handleSummaryMode(
   const accumulated = new Map<string, number>();
   let decomposed = 0;
   let skipped = 0;
+  let adjustedTrades = 0;
   let actualTotalPnl = 0;
   let markTotalPnl = 0;
 
@@ -293,6 +294,7 @@ async function handleSummaryMode(
             }
             actualTotalPnl += trade.actualPl;
             markTotalPnl += result.totalPnlChange;
+            if (result.adjustedLegPoints) adjustedTrades++;
             decomposed++;
           })
           .catch(() => {
@@ -340,6 +342,12 @@ async function handleSummaryMode(
   // low-quality market data rather than genuine fill advantage.
   const hints: string[] = [];
   if (hint) hints.push(hint);
+  if (adjustedTrades > 0) {
+    hints.push(
+      `${adjustedTrades} of ${decomposed} trade(s) contain in-the-money legs quoted slightly below ` +
+        "their lower bound; their greeks are estimates solved at the bound.",
+    );
+  }
   const edgeRatio =
     Math.abs(actualTotalPnl) > 0.01 ? Math.abs(executionEdge) / Math.abs(actualTotalPnl) : 0;
   if (edgeRatio > 3) {

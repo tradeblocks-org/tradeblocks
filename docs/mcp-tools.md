@@ -70,13 +70,42 @@ With these inputs omitted, both tools respond exactly as before.
 
 ## Trade Replay
 
-| Tool           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `replay_trade` | Replay trades with minute-level P&L path, MFE/MAE, and per-leg greeks. Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); backfill missing data explicitly with the data-pipeline tools. Quote sanity: opening-rotation quotes (before 09:32 ET) and quotes with a zero or missing bid or ask are dropped and the previous mark is carried forward; the path starts at the trade's entry time (`time_opened`, or `open_time` in hypothetical mode) and, with `close_at: "trade"` (default), ends at the close time (`time_closed`, or `close_time` in hypothetical mode). Three output formats: `full`, `sampled` (default), `summary`. |
+| Tool           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `replay_trade` | Replay trades with minute-level P&L path, MFE/MAE, and per-leg greeks. Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); backfill missing data explicitly with the data-pipeline tools. Quote sanity: opening-rotation quotes (before 09:32 ET) and quotes with a zero or missing bid or ask are dropped and the previous mark is carried forward, except no-bid quotes on a near-worthless leg (see below); the path starts at the trade's entry time (`time_opened`, or `open_time` in hypothetical mode) and, with `close_at: "trade"` (default), ends at the close time (`time_closed`, or `close_time` in hypothetical mode). Three output formats: `full`, `sampled` (default), `summary`. |
 
 For `replay_trade`'s computed model and units, see the
 [computed option-Greeks method](market-data.md#computed-option-greeks-method).
 Replay calculations are not themselves a stored quote's revision/provenance.
+
+How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks`,
+`get_greeks_attribution`, `batch_exit_analysis`) read marks and greeks:
+
+- **No-bid quotes.** Bid 0 with an ask of at most $0.10 is the normal market of a
+  near-worthless leg and is marked at half the ask, provided the leg's last
+  two-sided quote had a mid of at most $0.25 or there was none yet. After a higher
+  price the row is not used, the last price is carried forward, and `notes` says
+  how many rows this affected.
+- **Underlying price.** Quotes taken at the start of the minute are paired with the
+  underlying minute bar's open. That is used only on dates where the stored
+  provenance of every leg names ThetaData (`greeks_source` `thetadata`, or its
+  quote-mid greeks). Massive quotes are the last of the minute and keep the bar's
+  mark, `(high + low) / 2` without bid/ask. `source: "nbbo"` is written for both
+  providers, so quotes without other provenance, including ThetaData bulk downloads
+  and archive imports, also keep the bar's mark, with an entry in `notes`.
+  `spotBasis` reports which price was used.
+- **Rate.** Greeks use the bundled SOFR rate of the trade's open date
+  (`riskFreeRate`).
+- **Mids below the lower bound.** An in-the-money leg quoted below its European
+  lower bound by at most 0.05% of the underlying price (at least $0.05) gets its IV
+  solved at the bound. The leg is flagged `adjusted: "lower_bound"` and counted in
+  `adjustedLegPoints` and `notes`. A mid further below gets no greeks.
+- **Expiry.** At 16:00 on its expiry date a leg has its intrinsic delta. After that
+  date it counts as 0 in the delta triggers.
+- **Missing deltas.** A point where a live leg has no delta is skipped by
+  `positionDelta` and `perLegDelta` and counted in `skippedPoints`, also in
+  `batch_exit_analysis`. "No trigger" with skipped points does not mean the
+  threshold was never crossed.
 
 The separate offline `@tradeblocks/lib` calculation `replayBook` now accepts an
 optional per-member `sizingSchedule` (see

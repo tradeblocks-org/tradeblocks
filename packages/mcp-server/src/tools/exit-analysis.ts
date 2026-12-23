@@ -279,6 +279,8 @@ function buildExplicitLegClockNote(openTime?: string, closeTime?: string): strin
 
 export type AnalyzeExitTriggersToolResult = ReturnType<typeof analyzeExitTriggers> & {
   clockNote?: string;
+  /** The replay's notes on its marks and greeks (see replay_trade). */
+  replayNotes?: string[];
 };
 
 // ---------------------------------------------------------------------------
@@ -427,7 +429,11 @@ export async function handleAnalyzeExitTriggers(
       ? buildExplicitLegClockNote(open_time, close_time)
       : undefined;
 
-  return clockNote ? { ...analysisResult, clockNote } : analysisResult;
+  return {
+    ...analysisResult,
+    ...(clockNote ? { clockNote } : {}),
+    ...(replayResult.notes ? { replayNotes: replayResult.notes } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +535,8 @@ export async function handleDecomposeGreeks(
   // 7. Label each step with the timestamp of the bar it ends at (step i is
   //    pnlPath[i] → pnlPath[i+1]) so per-step consumers can place it in time.
   result.stepTimestamps = pnlPath.slice(1).map((p) => p.timestamp);
+  if (replayResult.notes) result.replayNotes = replayResult.notes;
+  if (replayResult.adjustedLegPoints) result.adjustedLegPoints = replayResult.adjustedLegPoints;
 
   // 8. Strip steps if format="summary"
   if (format === "summary") {

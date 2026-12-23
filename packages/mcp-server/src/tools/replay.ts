@@ -26,7 +26,9 @@ import {
   chooseLegQuotes,
   ooLegOccTicker,
   spxPmSeries,
+  quoteMinuteTiming,
   NO_BID_MAX_PRIOR_MID,
+  type QuoteMinuteTiming,
   type ReplayLeg,
   type ReplayResult,
   type GreeksConfig,
@@ -394,6 +396,7 @@ export async function handleReplayTrade(
   // across the gap.
   const unavailable: string[] = [];
   const notes: string[] = [];
+  const timingsByDate = new Map<string, Set<QuoteMinuteTiming>>();
   const barsByLeg: BarRow[][] = [];
   replayLegs = replayLegs.map((leg, i) => {
     const choice = chooseLegQuotes(leg.occTicker, quotesByOcc);
@@ -408,6 +411,18 @@ export async function handleReplayTrade(
           `because the leg's last two-sided price was above ${NO_BID_MAX_PRIOR_MID}; that ` +
           "price is carried forward and may be stale.",
       );
+    }
+    const quotesByDate = new Map<string, QuoteRow[]>();
+    for (const q of quotesByOcc.get(choice.occTicker) ?? []) {
+      const date = q.timestamp.slice(0, 10);
+      const rows = quotesByDate.get(date);
+      if (rows) rows.push(q);
+      else quotesByDate.set(date, [q]);
+    }
+    for (const [date, rows] of quotesByDate) {
+      const timings = timingsByDate.get(date) ?? new Set<QuoteMinuteTiming>();
+      timings.add(quoteMinuteTiming(rows));
+      timingsByDate.set(date, timings);
     }
     barsByLeg.push(
       choice.quotes.map((q) => {
@@ -498,15 +513,40 @@ export async function handleReplayTrade(
 
   // Build underlying price map for greeks config
   const underlyingPrices = new Map<string, number>();
-  // Option legs are marked from minute quote snapshots taken at the start of the
-  // minute, so the spot that matches them in time is the minute bar's open, not its
+  // Quotes taken at the start of the minute match the minute bar's open, not its
   // (high + low) / 2 (about 30 s later). In fast markets the later spot puts an
   // in-the-money leg's mid below intrinsic, its IV cannot be solved and the
-  // decomposition books the leg's whole move as residual. Daily bars keep the mark.
+  // decomposition books the leg's whole move as residual. The open is about 60 s
+  // too early for end-of-minute quotes, so it is used only on dates where every
+  // leg's quotes are known to be start-of-minute. Other dates, and daily bars,
+  // keep the bar's mark.
+  const spotBases = new Set<"minute_open" | "bar_mark">();
+  const unknownTimingDates = new Set<string>();
   for (const b of underlyingBars) {
     const ts = `${b.date} ${b.time ?? ""}`.trim();
-    const openOk = !underlyingFromDaily && b.time != null && Number.isFinite(b.open) && b.open > 0;
-    underlyingPrices.set(ts, openOk ? b.open : markPrice(b));
+    const timings = timingsByDate.get(b.date);
+    const useOpen =
+      !underlyingFromDaily && b.time != null && timings?.size === 1 && timings.has("start");
+    underlyingPrices.set(ts, useOpen ? b.open : markPrice(b));
+    if (timings) {
+      spotBases.add(useOpen ? "minute_open" : "bar_mark");
+      if (!useOpen && timings.has("unknown")) unknownTimingDates.add(b.date);
+    }
+  }
+  const spotBasis: ReplayResult["spotBasis"] =
+    underlyingFromDaily || spotBases.size === 0
+      ? underlyingFromDaily
+        ? "daily_bar"
+        : "bar_mark"
+      : spotBases.size === 2
+        ? "mixed"
+        : [...spotBases][0];
+  if (!underlyingFromDaily && unknownTimingDates.size > 0) {
+    notes.push(
+      `Greeks on ${unknownTimingDates.size} date(s) use the underlying minute bar's mark, not its ` +
+        "open: the stored quotes do not say whether they were taken at the start or the end of " +
+        "the minute, so spot and quote can be up to about 30 seconds apart.",
+    );
   }
 
   // Build sorted timestamps for tolerant nearest-timestamp lookup: when a
@@ -656,6 +696,18 @@ export async function handleReplayTrade(
     pnlPath = fullPath;
   }
 
+  // Counted on the whole analyzed path, not on the points the format keeps.
+  let adjustedLegPoints = 0;
+  for (const point of fullPath) {
+    for (const g of point.legGreeks ?? []) if (g.adjusted) adjustedLegPoints++;
+  }
+  if (adjustedLegPoints > 0) {
+    notes.push(
+      `${adjustedLegPoints} leg-minute(s) were quoted slightly below the option's lower bound; ` +
+        "their IV was solved at the bound, so those greeks (legGreeks[].adjusted) are estimates.",
+    );
+  }
+
   return {
     pnlPath,
     mfe,
@@ -666,7 +718,8 @@ export async function handleReplayTrade(
     totalBars: fullPath.length,
     legs: replayLegs,
     greeksWarning,
-    ...(greeksConfig ? { riskFreeRate: greeksConfig.riskFreeRate } : {}),
+    ...(greeksConfig ? { riskFreeRate: greeksConfig.riskFreeRate, spotBasis } : {}),
+    ...(adjustedLegPoints > 0 ? { adjustedLegPoints } : {}),
     ...(notes.length > 0 ? { notes } : {}),
   };
 }

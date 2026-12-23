@@ -58,6 +58,10 @@ export interface GreeksDecompositionResult {
   method: "full_reval" | "model" | "numerical"; // which method produced the attribution
   /** Timestamp of the bar each step ends at: stepTimestamps[i] labels the step pnlPath[i] → pnlPath[i+1]. */
   stepTimestamps?: string[];
+  /** The replay's notes on its marks and greeks (see replay_trade). */
+  replayNotes?: string[];
+  /** Leg-minutes whose IV was solved at the lower bound (estimates). */
+  adjustedLegPoints?: number;
 }
 
 export interface LegGroupDef {
@@ -482,6 +486,8 @@ export function decomposeGreeks(config: GreeksDecompositionConfig): GreeksDecomp
 
       // Step into expiration: at T2 = 0 the leg is worth its intrinsic value at S2,
       // so it is repriced exactly without an IV at the new bar (vega = vanna = 0).
+      // Only for a bar on the expiry date itself: the spot of a later date (a
+      // calendar's front leg without a 16:00 bar) is not the price it expired at.
       if (
         canFullReval &&
         lpi &&
@@ -493,7 +499,7 @@ export function decomposeGreeks(config: GreeksDecompositionConfig): GreeksDecomp
       ) {
         const dte1 = computeDte(cur.timestamp, lpi.expiryDate);
         const dte2 = computeDte(next.timestamp, lpi.expiryDate);
-        if (dte1 > 0 && dte2 <= 0) {
+        if (dte1 > 0 && dte2 <= 0 && next.timestamp.slice(0, 10) === lpi.expiryDate) {
           const curModel = cur.legGreeks?.[j]?.model;
           const intrinsic = (s: number) =>
             Math.max(0, lpi.type === "C" ? s - lpi.strike : lpi.strike - s);
