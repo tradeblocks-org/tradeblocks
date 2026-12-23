@@ -169,6 +169,26 @@ function crossesDirectionalMove(pctMove: number, threshold: number): boolean {
   return pctMove !== 0;
 }
 
+/** Expiry date "YYYY-MM-DD" from an OCC ticker, or null when it is not one. */
+function occExpiry(occTicker: string): string | null {
+  const m = occTicker.match(/(\d{2})(\d{2})(\d{2})[CP]\d{8}$/);
+  return m ? `20${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+/** True when the leg no longer exists at this point: its expiry date has passed. */
+function isExpired(point: PnlPoint, leg?: ReplayLeg): boolean {
+  const expiry = leg ? occExpiry(leg.occTicker) : null;
+  return expiry !== null && extractDate(point.timestamp) > expiry;
+}
+
+/**
+ * A leg's delta for the delta triggers: 0 after its expiry date (the front leg
+ * of a calendar held past the front expiry), null when it is unknown.
+ */
+function legDeltaAt(point: PnlPoint, legIndex: number, leg?: ReplayLeg): number | null {
+  return point.legGreeks?.[legIndex]?.delta ?? (isExpired(point, leg) ? 0 : null);
+}
+
 function adjustLegDeltaForPosition(rawDelta: number, leg?: ReplayLeg): number {
   return leg != null && leg.quantity < 0 ? -rawDelta : rawDelta;
 }
@@ -487,8 +507,16 @@ export function evaluateTrigger(
         // A leg without a delta makes the net delta unknown. Counting it as 0
         // would drop the leg (a missing in-the-money short leg hides the
         // breach) or, with all legs missing, read 0 and fire an exitBelow.
-        const netDelta = point.netDelta;
-        if (netDelta == null || point.legGreeks?.some((g) => g?.delta == null)) {
+        // A leg past its expiry date is not missing: it is gone and counts as 0.
+        const netDelta =
+          point.netDelta ??
+          (point.legGreeks && legs.length > 0 && legs.every((leg) => isExpired(point, leg))
+            ? 0
+            : null);
+        if (
+          netDelta == null ||
+          point.legGreeks?.some((_, li) => legDeltaAt(point, li, legs[li]) == null)
+        ) {
           if (stats) stats.skippedPoints++;
           break;
         }
@@ -510,11 +538,14 @@ export function evaluateTrigger(
       }
 
       case "perLegDelta": {
-        if (!point.legGreeks) break;
+        if (!point.legGreeks) {
+          if (stats) stats.skippedPoints++;
+          break;
+        }
         if (trigger.legIndex != null) {
           // Target a specific leg
           if (trigger.legIndex >= point.legGreeks.length) break;
-          const rawDelta = point.legGreeks[trigger.legIndex]?.delta;
+          const rawDelta = legDeltaAt(point, trigger.legIndex, legs[trigger.legIndex]);
           if (rawDelta == null) {
             if (stats) stats.skippedPoints++;
             break;
@@ -539,11 +570,11 @@ export function evaluateTrigger(
           }
         } else {
           // No legIndex — iterate all legs with abs() (backward compat)
-          if (point.legGreeks.some((g) => g?.delta == null)) {
+          if (point.legGreeks.some((_, li) => legDeltaAt(point, li, legs[li]) == null)) {
             if (stats) stats.skippedPoints++;
           }
           for (let li = 0; li < point.legGreeks.length; li++) {
-            const rawDelta = point.legGreeks[li]?.delta;
+            const rawDelta = legDeltaAt(point, li, legs[li]);
             if (rawDelta == null) continue;
             const legDelta = adjustLegDeltaForPosition(rawDelta, legs[li]);
             if (Math.abs(legDelta) >= threshold) {

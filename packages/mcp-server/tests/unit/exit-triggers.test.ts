@@ -1288,8 +1288,8 @@ describe("profitAction with closeAllocationPct", () => {
 
 describe("delta triggers with a leg that has no delta", () => {
   const legs: ReplayLeg[] = [
-    { occTicker: "SPXW250115P06000000", quantity: -1, entryPrice: 5.0, multiplier: 100 },
-    { occTicker: "SPXW250115P05900000", quantity: 1, entryPrice: 1.0, multiplier: 100 },
+    { occTicker: "SPXW260115P06000000", quantity: -1, entryPrice: 5.0, multiplier: 100 },
+    { occTicker: "SPXW260115P05900000", quantity: 1, entryPrice: 1.0, multiplier: 100 },
   ];
   const noDelta: GreeksResult = { delta: null, gamma: null, theta: null, vega: null, iv: null };
   const wing: GreeksResult = { delta: -0.05, gamma: 0.001, theta: -0.1, vega: 0.01, iv: 0.3 };
@@ -1343,6 +1343,83 @@ describe("delta triggers with a leg that has no delta", () => {
     };
     const stats = { skippedPoints: 0 };
     expect(evaluateTrigger(trigger, path, legs, stats)).toBeNull();
+    expect(stats.skippedPoints).toBe(2);
+  });
+});
+
+describe("delta triggers after a leg's expiry date", () => {
+  // Calendar: short front expired 2026-01-05, long back runs on.
+  const legs: ReplayLeg[] = [
+    { occTicker: "SPXW260105P06000000", quantity: -1, entryPrice: 5, multiplier: 100 },
+    { occTicker: "SPXW260112P06000000", quantity: 1, entryPrice: 12, multiplier: 100 },
+  ];
+  const none: GreeksResult = { delta: null, gamma: null, theta: null, vega: null, iv: null };
+  const back = (delta: number): GreeksResult => ({
+    delta,
+    gamma: 0.01,
+    theta: -1,
+    vega: 1,
+    iv: 0.2,
+  });
+  const dayAfter = "2026-01-06 09:32";
+
+  it("positionDelta counts the expired leg as 0 and still fires", () => {
+    const path = buildTestPath([0, 100], {
+      startTime: dayAfter,
+      deltas: [-0.4, -0.6],
+      legGreeks: [
+        [none, back(-0.4)],
+        [none, back(-0.6)],
+      ],
+    });
+    const stats = { skippedPoints: 0 };
+    const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitBelow: -0.5 };
+    expect(evaluateTrigger(trigger, path, legs, stats)!.index).toBe(1);
+    expect(stats.skippedPoints).toBe(0);
+  });
+
+  it("a missing delta on the expiry date itself is still missing", () => {
+    const path = buildTestPath([0], {
+      startTime: "2026-01-05 15:00",
+      deltas: [-0.6],
+      legGreeks: [[none, back(-0.6)]],
+    });
+    const stats = { skippedPoints: 0 };
+    const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitBelow: -0.5 };
+    expect(evaluateTrigger(trigger, path, legs, stats)).toBeNull();
+    expect(stats.skippedPoints).toBe(1);
+  });
+
+  it("a live leg without a delta is still missing after the other leg expired", () => {
+    const path = buildTestPath([0], { startTime: dayAfter, legGreeks: [[none, none]] });
+    const stats = { skippedPoints: 0 };
+    const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitBelow: 0.5 };
+    expect(evaluateTrigger(trigger, path, legs, stats)).toBeNull();
+    expect(stats.skippedPoints).toBe(1);
+  });
+
+  it("perLegDelta reads an expired leg as 0, by index and over all legs", () => {
+    const path = buildTestPath([0], {
+      startTime: dayAfter,
+      deltas: [-0.6],
+      legGreeks: [[none, back(-0.6)]],
+    });
+    const stats = { skippedPoints: 0 };
+    const byIndex: ExitTriggerConfig = {
+      type: "perLegDelta",
+      threshold: 0,
+      legIndex: 0,
+      exitBelow: 0.1,
+    };
+    expect(evaluateTrigger(byIndex, path, legs, stats)!.index).toBe(0);
+    expect(evaluateTrigger({ type: "perLegDelta", threshold: 0.9 }, path, legs, stats)).toBeNull();
+    expect(stats.skippedPoints).toBe(0);
+  });
+
+  it("counts perLegDelta points without any greeks as skipped", () => {
+    const stats = { skippedPoints: 0 };
+    const path = buildTestPath([0, 1], { startTime: dayAfter });
+    expect(evaluateTrigger({ type: "perLegDelta", threshold: 0.5 }, path, legs, stats)).toBeNull();
     expect(stats.skippedPoints).toBe(2);
   });
 });
