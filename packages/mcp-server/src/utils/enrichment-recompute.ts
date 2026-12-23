@@ -11,9 +11,13 @@
  */
 import type { MarketStores } from "../market/stores/index.ts";
 import type { BarRow } from "../market/stores/types.ts";
-import { enrichmentLookbackStart } from "./market-enricher.ts";
+import { MarketDataAuthorityError } from "../market/stores/spot-store.ts";
+import { ENRICHMENT_LOOKBACK_CALENDAR_DAYS, enrichmentLookbackStart } from "./market-enricher.ts";
 
 const VIX_FAMILY = new Set(["VIX", "VIX9D", "VIX3M"]);
+
+/** Tickers whose daily bars feed market.enriched_context (SPX sets Trend_Direction). */
+const CONTEXT_INPUTS = new Set([...VIX_FAMILY, "SPX"]);
 
 /** Inclusive session window that was recomputed for one ticker. */
 export interface RecomputedRange {
@@ -109,4 +113,86 @@ export async function recomputeEnrichmentRange(
 
 export function isVixFamily(ticker: string): boolean {
   return VIX_FAMILY.has(ticker);
+}
+
+/** First and last session whose daily OHLC changed, appeared or disappeared. */
+export interface AffectedSessions {
+  first: string;
+  last: string;
+}
+
+/** Changed sessions of one operation, by ticker. */
+export type AffectedByTicker = Map<string, AffectedSessions>;
+
+/**
+ * Daily OHLC around a write. Dates the store does not read as sessions, such as
+ * a file on a market holiday, count as absent instead of failing the write.
+ */
+export async function snapshotStoredOhlc(
+  stores: MarketStores,
+  ticker: string,
+  from: string,
+  to: string,
+): Promise<Map<string, DailyOhlc>> {
+  try {
+    return await snapshotDailyOhlc(stores, ticker, from, to);
+  } catch (error) {
+    if (error instanceof MarketDataAuthorityError) return new Map();
+    throw error;
+  }
+}
+
+/** Sessions whose daily OHLC differs between two snapshots, or null when none does. */
+export function affectedSessions(
+  before: Map<string, DailyOhlc>,
+  after: Map<string, DailyOhlc>,
+): AffectedSessions | null {
+  const { changedDates, addedDates, removedDates } = diffDailyOhlc(before, after);
+  const dates = [...changedDates, ...addedDates, ...removedDates].sort();
+  return dates.length > 0 ? { first: dates[0], last: dates[dates.length - 1] } : null;
+}
+
+/**
+ * Last calendar date whose enrichment can read a bar from `changed`.
+ *
+ * A session reads the lookback before the session it follows, so its reach is
+ * the lookback plus the longest gap between two sessions (a week is ample).
+ */
+export function lastDependentDate(changed: string): string {
+  const d = new Date(`${changed}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + ENRICHMENT_LOOKBACK_CALENDAR_DAYS + 7);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Recompute every stored session that reads a changed daily bar, and the
+ * cross-ticker context when one of its inputs changed.
+ *
+ * A change to the ticker's newest session has no dependents and costs nothing,
+ * which is every ordinary night.
+ */
+export async function recomputeDependents(
+  stores: MarketStores,
+  affected: ReadonlyMap<string, AffectedSessions>,
+): Promise<RecomputedRange[]> {
+  const ranges: RecomputedRange[] = [];
+  let contextFrom: string | null = null;
+  let contextTo = "";
+  for (const [ticker, { first, last }] of affected) {
+    const span = await tickerSpotSpan(stores, ticker);
+    if (!span) continue;
+    const reach = lastDependentDate(last);
+    const to = span.latest < reach ? span.latest : reach;
+    if (to <= first) continue;
+    await stores.enriched.compute(ticker, first, to);
+    ranges.push({ ticker, from: first, to });
+    if (CONTEXT_INPUTS.has(ticker)) {
+      if (contextFrom === null || first < contextFrom) contextFrom = first;
+      if (to > contextTo) contextTo = to;
+    }
+  }
+  if (contextFrom !== null && (await tickerSpotSpan(stores, "VIX"))) {
+    await stores.enriched.computeContext(contextFrom, contextTo);
+  }
+  return ranges;
 }

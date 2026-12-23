@@ -15,8 +15,11 @@
  * Checkpointing & resume:
  *   - Each completed chunk's per-date partitions are written before moving to
  *     the next chunk, so a crash resumes from the last completed chunk.
- *   - Date partitions already present on disk are skipped (resume). A chunk
- *     whose every date partition already exists is skipped entirely (no fetch).
+ *   - A chunk is skipped (no fetch) only when every weekday partition already
+ *     holds the root being fetched. Roots can share a partition (SPXW and SPX),
+ *     so a file existing does not prove this root was written to it.
+ *   - A partition that cannot be read counts as missing. It is moved aside, never
+ *     overwritten, before its replacement is written.
  *
  * Retry:
  *   - Transient gRPC errors (UNAVAILABLE / DEADLINE_EXCEEDED / RESOURCE_EXHAUSTED)
@@ -25,7 +28,8 @@
  *     account session shared with the running terminal — never retry-storm).
  *
  * All params are required (fail-loud, no silent defaults) except --chunk-days
- * (default 7) and --logfile (default ./oi-backfill-<ts>.log).
+ * (default 7), --logfile (default ./oi-backfill-<ts>.log) and --no-resume
+ * (default off; refetches every chunk and merges it into what is on disk).
  *
  * Usage:
  *   THETADATA_CREDENTIALS_FILE=/path/to/creds.txt \
@@ -34,12 +38,12 @@
  *     --start 2022-01-03 \
  *     --end 2026-03-31 \
  *     --store-root /path/to/data-root \
- *     [--chunk-days 7] [--logfile /path/to/oi-backfill.log]
+ *     [--chunk-days 7] [--logfile /path/to/oi-backfill.log] [--no-resume]
  */
 
-import { fileURLToPath } from "url";
+import { fileURLToPath, pathToFileURL } from "url";
 import { dirname, resolve, join } from "path";
-import { existsSync, mkdirSync, createWriteStream } from "fs";
+import { existsSync, mkdirSync, createWriteStream, renameSync } from "fs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DIST = resolve(__dirname, "../packages/mcp-server/dist/test-exports.js");
@@ -49,24 +53,40 @@ const SESSION_RE = /Invalid session ID|UNAUTHENTICATED/i;
 const NOT_FOUND_RE = /NOT_FOUND|No data found/i;
 const MAX_CHUNK_ATTEMPTS = 5;
 const RETRY_BASE_MS = 2000;
+// Flags that may be given bare. An explicit value must be true or false.
+const BOOLEAN_FLAGS = new Set(["no-resume"]);
 
 function die(message) {
   console.error(`ERROR ${message}`);
   process.exit(1);
 }
 
-function parseArgs(argv) {
+function requireBoolean(value, name) {
+  if (value !== "true" && value !== "false")
+    die(`--${name} must be true or false (got "${value}")`);
+  return value === "true";
+}
+
+export function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (!arg.startsWith("--")) die(`Unexpected positional argument: ${arg}`);
     const eq = arg.indexOf("=");
     if (eq >= 0) {
-      args[arg.slice(2, eq)] = arg.slice(eq + 1);
+      const name = arg.slice(2, eq);
+      const text = arg.slice(eq + 1);
+      args[name] = BOOLEAN_FLAGS.has(name) ? requireBoolean(text, name) : text;
       continue;
     }
     const key = arg.slice(2);
     const value = argv[i + 1];
+    if (BOOLEAN_FLAGS.has(key)) {
+      const bare = value === undefined || value.startsWith("--");
+      args[key] = bare ? true : requireBoolean(value, key);
+      if (!bare) i += 1;
+      continue;
+    }
     if (value === undefined || value.startsWith("--")) die(`Missing value for --${key}`);
     args[key] = value;
     i += 1;
@@ -84,14 +104,19 @@ function requireDate(value, name) {
   return text;
 }
 
-function requireRoots(value) {
-  if (!value) die('--roots is required (e.g. --roots "SPXW SPX")');
-  const roots = String(value)
+export function parseRoots(value) {
+  const roots = String(value ?? "")
     .split(/[\s,]+/)
     .map((r) => r.trim().toUpperCase())
     .filter(Boolean);
-  if (roots.length === 0) die("--roots must include at least one root");
   return [...new Set(roots)];
+}
+
+function requireRoots(value) {
+  if (!value) die('--roots is required (e.g. --roots "SPXW SPX")');
+  const roots = parseRoots(value);
+  if (roots.length === 0) die("--roots must include at least one root");
+  return roots;
 }
 
 function requirePositiveInt(value, name, fallback) {
@@ -107,9 +132,21 @@ function requirePositiveInt(value, name, fallback) {
 // Wire root -> canonical underlying for partitioning. SPXW (weeklies/dailies)
 // and SPX (monthlies) both partition under underlying=SPX, mirroring the quote
 // store. Other roots partition under themselves.
-function underlyingForRoot(root) {
+export function underlyingForRoot(root) {
   if (root === "SPX" || root === "SPXW") return "SPX";
   return root;
+}
+
+// The roots whose contracts a partition holds. An OCC ticker is the root followed
+// by a fixed 15-character tail (yymmdd, C or P, 8-digit strike). Throws when the
+// file cannot be read.
+export async function readPartitionRoots(conn, file) {
+  const reader = await conn.runAndReadAll(
+    `SELECT DISTINCT regexp_extract(ticker, '^(?:O:)?(.+)[0-9]{6}[CP][0-9]{8}$', 1)
+       FROM read_parquet($1, hive_partitioning=false)`,
+    [file],
+  );
+  return new Set(reader.getRows().map((row) => String(row[0])));
 }
 
 function addDaysIso(iso, days) {
@@ -149,8 +186,9 @@ function makeLogger(logfile) {
   };
 }
 
-async function main() {
-  const args = parseArgs(process.argv.slice(2));
+// `market` stands in for the built MCP module so tests can run without a provider.
+export async function main(argv = process.argv.slice(2), market = null) {
+  const args = parseArgs(argv);
   const roots = requireRoots(args.roots);
   const start = requireDate(args.start, "start");
   const end = requireDate(args.end, "end");
@@ -158,12 +196,9 @@ async function main() {
   const chunkDays = requirePositiveInt(args["chunk-days"], "chunk-days", 7);
   const storeRoot = args["store-root"];
   if (!storeRoot) die("--store-root is required (e.g. --store-root /path/to/data-root)");
-  // --no-resume disables the chunk-level skip-if-partition-exists check. Needed when a
-  // second root (SPX) shares an underlying partition with a root already written (SPXW):
-  // the per-date write below merges by occ_ticker, so re-fetching is idempotent and only
-  // ADDS the second root's (distinct) tickers. Without this, SPX skips every chunk SPXW
-  // already created.
-  const noResume = process.argv.includes("--no-resume");
+  // --no-resume refetches chunks this root already covers. The per-date write below
+  // merges by occ_ticker, so re-fetching is idempotent.
+  const noResume = args["no-resume"] === true;
 
   if (!process.env.THETADATA_CREDENTIALS_FILE) {
     die("THETADATA_CREDENTIALS_FILE env var is required (path to ThetaData creds file)");
@@ -182,7 +217,7 @@ async function main() {
     `START roots=${roots.join(",")} window=${start}..${end} chunkDays=${chunkDays} storeRoot=${storeRoot} logfile=${logfile}`,
   );
 
-  const mod = await import(DIST);
+  const mod = market ?? (await import(DIST));
   const {
     ThetaMddsClient,
     optionHistoryOpenInterest,
@@ -215,6 +250,18 @@ async function main() {
   };
   const store = new ParquetOiDailyStore(ctx);
 
+  async function rootPresent(root, underlying, date) {
+    const file = partitionFile(underlying, date);
+    if (!existsSync(file)) return false;
+    try {
+      return (await readPartitionRoots(conn, file)).has(root);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      logger.log(`[${root}] ${date} UNREADABLE partition, treating as missing: ${msg}`);
+      return false;
+    }
+  }
+
   const client = new ThetaMddsClient();
   await client.connect();
   logger.log(
@@ -235,25 +282,25 @@ async function main() {
       const rootStats = perRoot.get(root);
 
       for (const chunk of chunks) {
-        // Resume: if every date partition in this chunk already exists, skip the
-        // whole fetch. (We can't know which trading days exist without fetching,
-        // so we only skip a chunk when there is at least one existing partition
-        // covering it AND no missing trading-day partitions would be created —
-        // conservative: skip only when ALL calendar dates have partitions OR the
-        // chunk is fully behind the latest existing partition. Simpler + safe:
-        // skip when the chunk's partition file for every weekday already exists.)
+        // Resume: skip the fetch only when every weekday partition already holds
+        // this root. A market holiday has no partition, so its chunk is refetched;
+        // the write below is idempotent.
         const calendarDates = [];
         for (let d = chunk.from; d <= chunk.to; d = addDaysIso(d, 1)) calendarDates.push(d);
         const weekdays = calendarDates.filter((d) => {
           const dow = new Date(`${d}T12:00:00.000Z`).getUTCDay();
           return dow !== 0 && dow !== 6;
         });
-        const allWeekdaysPresent =
-          weekdays.length > 0 && weekdays.every((d) => existsSync(partitionFile(underlying, d)));
-        if (!noResume && allWeekdaysPresent) {
-          rootStats.skippedChunks += 1;
-          logger.log(`[${root}] ${chunk.from}..${chunk.to} SKIP (all weekday partitions present)`);
-          continue;
+        if (!noResume) {
+          let missing = 0;
+          for (const d of weekdays) {
+            if (!(await rootPresent(root, underlying, d))) missing += 1;
+          }
+          if (weekdays.length > 0 && missing === 0) {
+            rootStats.skippedChunks += 1;
+            logger.log(`[${root}] ${chunk.from}..${chunk.to} SKIP (${root} in every weekday file)`);
+            continue;
+          }
         }
 
         const chunkStart = Date.now();
@@ -323,19 +370,24 @@ async function main() {
           });
         }
 
-        // Checkpoint: write each date partition. Skip dates already on disk
-        // (resume at partition granularity). For roots that share an underlying
-        // (SPX + SPXW), a later root must NOT clobber an earlier root's
-        // partition — so when both roots target the same underlying, append by
-        // reading existing rows and merging. SPXW runs first by convention;
-        // append-merge keeps it safe regardless of order.
+        // Checkpoint: write each date partition. Roots that share an underlying
+        // (SPX + SPXW) must not clobber each other, so rows already on disk are
+        // read back and merged, whatever order the roots run in.
         let written = 0;
         for (const [date, rows] of byDate) {
           const file = partitionFile(underlying, date);
           if (existsSync(file)) {
             // Merge with existing partition (other root or prior run) and
             // de-dup on occ_ticker so re-runs are idempotent.
-            const existing = await store.readOiDaily(underlying, date, date);
+            let existing = [];
+            try {
+              existing = await store.readOiDaily(underlying, date, date);
+            } catch (error) {
+              const msg = error instanceof Error ? error.message : String(error);
+              const aside = `${file}.unreadable-${Date.now()}`;
+              renameSync(file, aside);
+              logger.log(`[${root}] ${date} UNREADABLE partition moved to ${aside}: ${msg}`);
+            }
             const merged = new Map();
             for (const er of existing) merged.set(er.occ_ticker, er);
             for (const nr of rows) merged.set(nr.occ_ticker, nr);
@@ -396,7 +448,10 @@ async function main() {
   process.exitCode = failedChunkList.length === 0 ? 0 : 1;
 }
 
-main().catch((error) => {
-  console.error("ERROR", error instanceof Error ? error.stack || error.message : String(error));
-  process.exitCode = 1;
-});
+const invokedAsScript = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (invokedAsScript) {
+  main().catch((error) => {
+    console.error("ERROR", error instanceof Error ? error.stack || error.message : String(error));
+    process.exitCode = 1;
+  });
+}

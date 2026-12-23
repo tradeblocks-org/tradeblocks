@@ -92,9 +92,9 @@ describe("enrichment with unrelated published history", () => {
     // The authority bundle snapshots prototype methods at construction time.
     const readBars = jest.spyOn(ParquetSpotStore.prototype, "readBars");
     const stores = createMarketStores(fixture.ctx);
-    // Two real sessions precede the refresh by more than the 200-day
+    // Two real sessions precede the refresh by more than the 600-day
     // incremental lookback, so re-reading only the watermark window misses them.
-    const sessions = ["2024-01-02", "2024-01-03", "2025-02-07"];
+    const sessions = ["2024-01-02", "2024-01-03", "2025-10-06"];
     for (const [index, date] of sessions.entries()) {
       const close = 100 + index;
       await stores.spot.writeBars("XLC", date, [

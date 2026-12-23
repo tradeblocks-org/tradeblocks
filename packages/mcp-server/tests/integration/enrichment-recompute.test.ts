@@ -312,13 +312,13 @@ describe.each([
     );
   });
 
-  describe("ticker with no watermark and history older than the 200-day lookback", () => {
+  describe("ticker with no watermark and history older than the 600-day lookback", () => {
     const FROM = "2021-03-01";
 
     async function seedLongHistoryWithoutWatermark() {
-      // Start >200 days before FROM so the warmup rows read before FROM carry
+      // Start >600 days before FROM so the warmup rows read before FROM carry
       // real, fully warmed values that a cut-off recompute would clobber.
-      const long = buildSeries("2020-01-02", "2021-03-31");
+      const long = buildSeries("2018-06-01", "2021-03-31");
       await importBars(long, "long-history.csv");
       await fs.rm(
         path.join(getDataRoot(fixture.ctx.dataDir), "market-meta", "enrichment-watermarks.json"),
@@ -326,12 +326,12 @@ describe.each([
       );
       const before = await stores.enriched.read({
         ticker: "SPX",
-        from: "2020-01-02",
+        from: "2018-06-01",
         to: "2021-02-26",
       });
       expect(before.length).toBeGreaterThan(200);
       // Sanity: the warmup rows we are protecting hold real values.
-      const probe = before.find((r) => String(r.date).slice(0, 10) === "2020-08-13")!;
+      const probe = before.find((r) => String(r.date).slice(0, 10) === "2019-07-10")!;
       expect(probe.Prior_Close).not.toBeNull();
       expect(probe.RSI_14).not.toBeNull();
       return { long, before };
@@ -344,7 +344,7 @@ describe.each([
 
       const after = await stores.enriched.read({
         ticker: "SPX",
-        from: "2020-01-02",
+        from: "2018-06-01",
         to: "2021-02-26",
       });
       expect(JSON.stringify(after)).toBe(JSON.stringify(before));
@@ -357,7 +357,7 @@ describe.each([
 
       const after = await stores.enriched.read({
         ticker: "SPX",
-        from: "2020-01-02",
+        from: "2018-06-01",
         to: "2021-02-26",
       });
       expect(JSON.stringify(after)).toBe(JSON.stringify(before));
