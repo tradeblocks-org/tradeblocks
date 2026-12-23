@@ -400,6 +400,13 @@ describe("end of the record (recordEnd)", () => {
     expect(report.unobservableRuleDays!.sample).toEqual(["2023-12-18"]);
   });
 
+  it("refuses an entry window that starts after it ends", () => {
+    const windowed = (from: string, to: string) =>
+      buildRuleCalendar(allButLast(), { ...rule, entryWindow: { from, to } }, range);
+    expect(() => windowed("10:00", "09:30")).toThrow("entryWindow from 10:00 is after to 09:30");
+    expect(windowed("09:35", "09:35").entryWindow!.checked).toBeGreaterThan(0);
+  });
+
   it("keeps the default report unchanged and refuses an impossible recordEnd", () => {
     expect(buildRuleCalendar(allButLast(), rule, range)).not.toHaveProperty("unobservableRuleDays");
     expect(() => buildRuleCalendar(allButLast(), rule, range, { recordEnd: "2023-02-30" })).toThrow(

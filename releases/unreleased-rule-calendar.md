@@ -25,4 +25,5 @@ A backtest reports no close after the end of its range, so an entry on one of
 the last rule days that would expire after the end is not in the trade log.
 Pass that day as `recordEnd`: such rule days are listed in
 `unobservableRuleDays` instead of being counted as missing. Without `recordEnd`
-the report is unchanged.
+the report has no such field. An `entryWindow` whose `from` is after its `to` is
+refused.

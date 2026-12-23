@@ -8,11 +8,18 @@ drop out, so the comparison cannot show the filter's effect.
 Two optional inputs change that. `unobservedDays: "zero"` counts a grid day
 without a position as a flat day with 0 P&L while the strategy was running. `grid: "xnys"` builds the grid from every NYSE
 session between the compared strategies' first and last trade date (2013-2030),
-plus any trade date that is not a session. With the default settings (both
-omitted, or passed as `"exclude"` and `"trades"`) the tool behaves and responds
-exactly as before; a non-default setting of either adds `unobservedDays`,
+plus any trade date that is not a session. The default settings (both omitted,
+or passed as `"exclude"` and `"trades"`) use the same day rule as before and add
+none of these fields. Default results can still differ from 4.7.1: this release
+also changes how short runs are resampled and which trades define the day grid
+(see the other two paired-comparison notes). A non-default setting of either adds `unobservedDays`,
 `grid` and `dayGridMethodology` to the response, and with `grid: "xnys"`
 `attributionMethodology` describes the XNYS session calendar.
+
+`"zero"` can only count days that are on the grid. With the default grid
+`"trades"` those are the dates on which a compared strategy opened or closed a
+trade, so for a single strategy it changes nothing, even with `coverage`. Pass
+`grid: "xnys"` to count every session without a position.
 
 A day without a position is a real 0 P&L day only while the strategy was
 running. The optional `coverage: { A: { from, through }, B: { from, through } }`

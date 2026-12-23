@@ -44,7 +44,8 @@ export const ruleCalendarInputSchema = z.object({
         })
         .optional()
         .describe(
-          "Inclusive entry window in the trade log's time zone. Entries without a time or " +
+          "Inclusive entry window in the trade log's time zone; from must not be after to. " +
+            "Entries without a time or " +
             "with a malformed time are reported separately, not inside or outside.",
         ),
     })

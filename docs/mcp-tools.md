@@ -687,7 +687,8 @@ first eligible listed expiry.
   `mismatchShare` (share of resolved entries whose observed DTE differs from
   `dte`) and a DTE histogram; `maxYearMismatchShare` is the worst year.
 - Entry window: `checked` entries have a valid time (`H:mm` or `HH:mm`, optional
-  `:ss`) and are counted inside or in `outside`. A missing `Time Opened` is
+  `:ss`) and are counted inside or in `outside`. A window whose `from` is after
+  its `to` is refused. A missing `Time Opened` is
   `unknownTime` (the loader's `00:00:00` placeholder is not an entry time); a
   malformed time (`09:35junk`, `25:00`) is `invalidTime`. Neither is counted
   inside or outside the window.
@@ -698,7 +699,7 @@ first eligible listed expiry.
   after `recordEnd` is listed in `unobservableRuleDays` (`recordEnd`, `count`,
   `sample`) and left out of `missingRuleDays` and its share. A rule day whose
   expiry is on or before `recordEnd` still counts as missing; 0 DTE is never
-  affected. Without `recordEnd` the report is unchanged and has no
+  affected. Without `recordEnd` the report has no
   `unobservableRuleDays`.
 
 ### Paired comparison: days without a position
@@ -718,8 +719,14 @@ show what the filter gained or lost.
   session, so holding periods and flat days are counted in sessions. Trades
   outside 2013-2030 are refused for this grid.
 
+`"zero"` can only count days that are on the grid. With `grid: "trades"` those are
+the dates on which a compared strategy opened or closed a trade, so without
+`strategyB` it gives the same result as `"exclude"`, even with `coverage`. Use
+`grid: "xnys"` to count every session without a position. The response repeats this
+limit in `dayGridMethodology`.
+
 With the default settings (both options omitted, or passed as `"exclude"` and
-`"trades"`) the response is unchanged. A non-default setting of either option
+`"trades"`) the response has none of the fields below. A non-default setting of either option
 adds `unobservedDays`, `grid` and `dayGridMethodology` to the response. With
 `grid: "xnys"`, `attributionMethodology` describes the XNYS session calendar
 instead of the trade-date grid.
@@ -788,8 +795,8 @@ Under `"zero"` the response adds:
 
 `dayGridMethodology` states which coverage was used. Power checks
 (`effectiveN`, `effectiveNFloorBlocks`, `underpowered`) count the compared grid
-days after the coverage rule. Responses with `unobservedDays: "exclude"` are
-unchanged.
+days after the coverage rule. Responses with `unobservedDays: "exclude"` have
+none of these fields.
 
 ### Monte Carlo input series and marked-account risk
 

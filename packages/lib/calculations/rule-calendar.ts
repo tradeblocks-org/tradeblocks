@@ -262,7 +262,8 @@ function share(part: number, whole: number): number | null {
  * an Option Omega backtest its `rangeEnd`: a position still open then is left
  * out of the log or closed on that day). A rule day without an entry whose
  * earliest expiry falls after it is reported in `unobservableRuleDays`, not
- * as missing. Throws RangeError for a recordEnd that is not a calendar date.
+ * as missing. Throws RangeError for a recordEnd that is not a calendar date and
+ * for an entry window that starts after it ends.
  */
 export function buildRuleCalendar(
   trades: RuleCalendarTrade[],
@@ -273,6 +274,11 @@ export function buildRuleCalendar(
   const recordEnd = options?.recordEnd;
   if (recordEnd !== undefined && !isCalendarDay(recordEnd)) {
     throw new RangeError(`recordEnd ${recordEnd} is not a calendar date (YYYY-MM-DD)`);
+  }
+  if (rule.entryWindow && rule.entryWindow.from > rule.entryWindow.to) {
+    throw new RangeError(
+      `entryWindow from ${rule.entryWindow.from} is after to ${rule.entryWindow.to}`,
+    );
   }
   const openDates = trades.map((t) => t.openDate).sort();
   const from = range?.from ?? openDates[0];

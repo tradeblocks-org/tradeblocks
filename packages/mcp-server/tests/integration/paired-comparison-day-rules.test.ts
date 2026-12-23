@@ -142,11 +142,33 @@ describe("unobservedDays and grid", () => {
     expect(data).toEqual(compare().data);
   });
 
-  it("keeps the default attribution text byte-identical to earlier releases", () => {
+  it("keeps the trades-grid attribution text for every unobservedDays setting", () => {
     expect(compare().data.attributionMethodology).toBe(BASE_ATTRIBUTION_NOTE);
     expect(compare("exclude", "trades").data.attributionMethodology).toBe(BASE_ATTRIBUTION_NOTE);
     // The trades grid is unchanged by unobservedDays, so is its description.
     expect(compare("zero").data.attributionMethodology).toBe(BASE_ATTRIBUTION_NOTE);
+  });
+
+  it("states that zero on the trades grid counts trade dates only", () => {
+    expect(compare("zero").data.dayGridMethodology).toContain('Limit: on grid "trades"');
+    expect(compare("zero", "xnys").data.dayGridMethodology).not.toContain("Limit:");
+
+    // One +100 trade every 7 days: without strategyB no flat day is on the trades grid.
+    const weekly = Array.from({ length: 20 }, (_, i) => makeTrade(i * 7, i * 7, 100, "A"));
+    const single = (unobservedDays: "exclude" | "zero", grid: "trades" | "xnys") =>
+      runPairedBootstrapComparison({
+        armATrades: weekly,
+        armBTrades: null,
+        statistic: "mean_daily_pnl",
+        ciLevel: 0.95,
+        resamples: 200,
+        seed: 1,
+        strategyA: "A",
+        unobservedDays,
+        grid,
+      }).result;
+    expect(single("zero", "trades").point).toBe(single("exclude", "trades").point);
+    expect(single("zero", "xnys").point!).toBeLessThan(50);
   });
 
   it("describes the XNYS session calendar in both text fields for grid xnys", () => {

@@ -35,8 +35,7 @@ const ATTRIBUTION_NOTE =
   "calendar is assumed, so weekends or holidays appear only if a trade spans them.";
 
 /**
- * attributionMethodology for grid "xnys". The default grid keeps ATTRIBUTION_NOTE
- * unchanged so the default response stays byte-identical to earlier releases.
+ * attributionMethodology for grid "xnys". The default grid keeps ATTRIBUTION_NOTE.
  */
 const ATTRIBUTION_NOTE_XNYS =
   "A trade's P&L is attributed evenly across the trading days it was open " +
@@ -143,7 +142,10 @@ export const pairedComparisonInputSchema = z.object({
         "not observed and only days both arms hold are compared. 'zero': the day counts as " +
         "a flat day with 0 P&L while the strategy was running, so days a filter skips stay in " +
         "the comparison: inside each strategy's coverage when given, otherwise inside the " +
-        "common held window of both strategies (the later first open to the earlier last close).",
+        "common held window of both strategies (the later first open to the earlier last close). " +
+        "Only grid days can be flat days: with the default grid 'trades' that is only dates on " +
+        "which a compared strategy opened or closed a trade, so without strategyB 'zero' changes " +
+        "nothing. Use grid 'xnys' to count every session without a position.",
     ),
   grid: z
     .enum(["trades", "xnys"])
@@ -737,8 +739,7 @@ export function runPairedBootstrapComparison(
           : ATTRIBUTION_NOTE_XNYS,
   };
 
-  // Echoed only when a non-default day rule is in effect, so the default
-  // response stays byte-identical to earlier releases.
+  // Echoed only when a non-default day rule is in effect.
   if (unobservedDays !== "exclude" || gridMode !== "trades") {
     data.unobservedDays = unobservedDays;
     data.grid = gridMode;
@@ -775,7 +776,13 @@ export function runPairedBootstrapComparison(
         `Coverage (held window): no coverage given, so days without a position count as 0 ` +
         `P&L from ${windowA!.from} to ${windowA!.through} (first open to last close).`;
     }
-    data.dayGridMethodology = gridText + dayText;
+    const limitText =
+      unobservedDays === "zero" && gridMode === "trades"
+        ? ' Limit: on grid "trades" only dates on which a compared strategy opened or closed a ' +
+          "trade can be flat days; other sessions without a position are not counted. Use grid " +
+          '"xnys" to count them.'
+        : "";
+    data.dayGridMethodology = gridText + dayText + limitText;
   }
 
   // Coverage actually used; only under "zero", so "exclude" stays unchanged.
