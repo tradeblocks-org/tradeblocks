@@ -11,6 +11,7 @@
 import {
   analyzeExitTriggers,
   type ExitTriggerConfig,
+  type TriggerCheck,
   type TriggerType,
   type PartialClose,
 } from "./exit-triggers.ts";
@@ -64,6 +65,8 @@ export interface TradeExitResult {
   fireTimestamp: string | null;
   /** Partial position closes from profitAction steps (if any). */
   partialCloses?: PartialClose[];
+  /** Triggers not evaluated at every point of this trade; absent when all were. */
+  notFullyChecked?: TriggerCheck[];
   /** Points each delta trigger could not evaluate on this trade (a leg had no delta). */
   skippedPoints?: Array<{ type: TriggerType; points: number }>;
 }
@@ -136,7 +139,7 @@ export interface BatchExitResult {
     structureType: string;
     exitRules: string[];
   };
-  /** Trades skipped due to replay errors (D-15). */
+  /** Trades not evaluated: replay failed (D-15), or a leg the policy names is missing. */
   skippedTrades?: Array<{ tradeIndex: number; dateOpened: string; error: string }>;
   /**
    * Points the delta triggers skipped because a leg had no delta. A trade counted
@@ -347,20 +350,22 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
     // Last path point P&L — used as holdToEnd value
     const lastPnl = pnlPath.length > 0 ? pnlPath[pnlPath.length - 1].strategyPnl : 0;
 
-    // Copy entryCost onto each trigger config for percentage-based triggers (D-11)
-    const triggersWithCost = candidatePolicy.map((t) => ({
+    // Add this trade's entry cost (percent triggers, D-11) and open date (ditExit).
+    const tradeTriggers = candidatePolicy.map((t) => ({
       ...t,
       entryCost,
+      openDate: dateOpened,
     }));
 
     // Run exit trigger analysis with candidate policy
     const analysisResult = analyzeExitTriggers({
       pnlPath,
       legs,
-      triggers: triggersWithCost,
+      triggers: tradeTriggers,
     });
 
-    const { firstToFire, partialCloses, skippedPoints } = analysisResult.overall;
+    const { firstToFire, partialCloses, skippedPoints, checks } = analysisResult.overall;
+    const notFullyChecked = checks.filter((c) => c.evaluated < c.expected || c.evaluated === 0);
 
     // Candidate P&L: account for partial closes from profitAction steps
     let candidatePnl: number;
@@ -398,6 +403,7 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
       triggerFired,
       fireTimestamp,
       partialCloses: partialCloses && partialCloses.length > 0 ? partialCloses : undefined,
+      ...(notFullyChecked.length > 0 ? { notFullyChecked } : {}),
       ...(skippedPoints ? { skippedPoints } : {}),
     };
   });
@@ -426,9 +432,19 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
 
   // Build summary string
   const topTrigger = triggerAttribution.length > 0 ? triggerAttribution[0] : null;
-  const topTriggerStr = topTrigger
-    ? `Top trigger: ${topTrigger.trigger} fired on ${topTrigger.count} trades.`
-    : "No triggers fired.";
+  // "noTrigger" says nothing where a trigger was not evaluated at every point.
+  const uncheckedNoTrigger = perTradeResults.filter(
+    (t) => t.triggerFired === "noTrigger" && t.notFullyChecked,
+  ).length;
+  const topTriggerStr =
+    (candidatePolicy.length === 0
+      ? "No triggers were given."
+      : topTrigger?.trigger === "noTrigger"
+        ? `Most often no trigger fired (${topTrigger.count} trades).`
+        : `Top trigger: ${topTrigger?.trigger} fired on ${topTrigger?.count} trades.`) +
+    (uncheckedNoTrigger > 0
+      ? ` ${uncheckedNoTrigger} trade(s) counted as noTrigger could not be fully checked.`
+      : "");
 
   const summary =
     `Analyzed ${trades.length} trades: candidate win rate ${(aggregate.winRate * 100).toFixed(1)}%, ` +

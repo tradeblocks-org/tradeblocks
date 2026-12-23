@@ -223,7 +223,7 @@ describe("registered analyze_exit_triggers money boundaries", () => {
     expect(data.overall.firstToFire!.detail).toContain("($0.0001)");
   });
 
-  it("analyses a percentage target when explicit leg prices cancel to zero", async () => {
+  it("refuses a percentage target when explicit leg prices cancel to zero", async () => {
     const result = await runAnalyzeTool(
       {
         legs: [
@@ -235,10 +235,9 @@ describe("registered analyze_exit_triggers money boundaries", () => {
       },
       [0, 0],
     );
-
-    const data = analysis(result);
-    expect(data.overall.firstToFire).not.toBeNull();
-    expect(data.overall.firstToFire!.detail).toContain("($0.00)");
+    // A percentage of nothing is $0.00, which every point at or above $0 would reach.
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("the entry cost is 0");
   });
 
   it("fires and reports a high-domain target at its resolved figure", async () => {
@@ -357,7 +356,7 @@ describe("registered batch_exit_analysis money boundaries", () => {
       perTrade: Array<{ tradeIndex: number; triggerFired: string; candidatePnl: number }>;
       skippedTrades: Array<{ tradeIndex: number; dateOpened: string; error: string }>;
     };
-    expect(data.summary).toContain("Analyzed 1 trades (1 skipped due to replay errors)");
+    expect(data.summary).toContain("Analyzed 1 trades (1 skipped, see skippedTrades)");
     expect(data.perTrade).toHaveLength(1);
     expect(data.perTrade[0]?.tradeIndex).toBe(1);
     expect(data.perTrade[0]?.triggerFired).toBe("noTrigger");

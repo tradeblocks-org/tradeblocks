@@ -34,6 +34,7 @@ import {
   type GreeksConfig,
 } from "../utils/trade-replay.ts";
 import type { BarRow } from "../utils/market-provider.ts";
+import { tradeClock } from "./shared/exit-input-gate.ts";
 import { getSofrRateByKey } from "@tradeblocks/lib";
 
 /** Risk-free rate (decimal) for option repricing on `date` (YYYY-MM-DD): bundled SOFR. */
@@ -81,16 +82,14 @@ export const replayTradeSchema = z.object({
     .describe(
       "Trade close date YYYY-MM-DD (required for hypothetical, auto-resolved for tradelog)",
     ),
-  open_time: z
-    .string()
+  open_time: tradeClock
     .optional()
     .describe(
       "Trade entry time HH:MM ET. The P&L path starts at the first bar at or after this time " +
         "on open_date. Optional for hypothetical mode (defaults to the first available bar); " +
         "auto-resolved from the tradelog's time_opened in tradelog mode.",
     ),
-  close_time: z
-    .string()
+  close_time: tradeClock
     .optional()
     .describe(
       "Trade close time HH:MM ET. When close_at is 'trade' (default), the P&L path ends at the " +
@@ -116,12 +115,6 @@ export const replayTradeSchema = z.object({
       "When to end the P&L path: 'trade' (default) truncates at the trade's close time " +
         "(tradelog time_closed, or close_time in hypothetical mode), " +
         "'expiry' shows the full path through close_date / option expiry.",
-    ),
-  skip_quotes: z
-    .boolean()
-    .default(false)
-    .describe(
-      "Skip NBBO quote enrichment for option bars. Faster, but uses cached trade bars / HL2 marks.",
     ),
 });
 
@@ -208,15 +201,17 @@ export async function handleReplayTrade(
   stores: MarketStores,
   injectedConn?: import("@duckdb/node-api").DuckDBConnection,
 ): Promise<ReplayResult> {
-  const {
-    legs: inputLegs,
-    block_id,
-    trade_index,
-    multiplier,
-    close_at = "trade",
-    skip_quotes,
-  } = params;
+  const { legs: inputLegs, block_id, trade_index, multiplier, close_at = "trade" } = params;
   let { open_date, close_date } = params;
+  if (inputLegs?.length && (block_id !== undefined || trade_index !== undefined)) {
+    throw new Error("Give either legs or block_id + trade_index, not both");
+  }
+  if (!inputLegs?.length && (params.open_time || params.close_time)) {
+    throw new Error(
+      "open_time and close_time apply to explicit legs only; a trade from a block uses the times " +
+        "in its trade log",
+    );
+  }
   let tradeOpenTimestamp: string | undefined; // "YYYY-MM-DD HH:MM" when the trade was entered
   let tradeCloseTimestamp: string | undefined; // "YYYY-MM-DD HH:MM" when trade actually closed
 
@@ -353,11 +348,6 @@ export async function handleReplayTrade(
   //
   // Group OCC tickers by underlying before each readQuotes call: the store
   // enforces a single-underlying invariant per call.
-  //
-  // skip_quotes is a no-op for option-leg reads — quotes ARE the source of
-  // truth here. Parameter remains in the schema for backward compat with
-  // callers.
-  void skip_quotes;
 
   const byUnderlying = new Map<string, Set<string>>();
   const addRead = (occTicker: string) => {

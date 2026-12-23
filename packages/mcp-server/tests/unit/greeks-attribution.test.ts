@@ -137,7 +137,7 @@ describe("assessPrecision", () => {
     const result = assessPrecision(300, 1000);
     expect(result.precision).toBe("low");
     expect(result.hint).toContain("Residual is 30%");
-    expect(result.hint).toContain("skip_quotes=false");
+    expect(result.hint).toContain("Check the stored option quotes");
   });
 
   it("returns high precision when total P&L is zero", () => {

@@ -56,7 +56,7 @@ export interface ExitTriggerConfig {
   expiry?: string; // YYYY-MM-DD for dteExit
   openDate?: string; // YYYY-MM-DD for ditExit
   clockTime?: string; // "HH:MM" for clockTimeExit (threshold ignored)
-  trailAmount?: number; // Dollar trail for trailingStop
+  trailAmount?: number; // Dollar trail for trailingStop (not used with unit "percent")
   // Directional delta fields (per-leg directional exits):
   legIndex?: number; // perLegDelta: 0-based index into the position's legs, inside leg groups too
   exitAbove?: number; // Fire when value > exitAbove (directional, no abs)
@@ -93,10 +93,28 @@ export interface ExitTriggerResult {
     pnlDifference: number; // firstToFire.pnl - actualExit.pnl
   };
   partialCloses?: PartialClose[]; // Partial position closes from profitAction steps
-  // Delta triggers skip a point where a leg has no delta (IV not solvable, no spot);
-  // listed per trigger so a trigger that never fired is not read as "never breached".
+  // How far each trigger was checked, in input order. The only basis for "did not fire".
+  checks: TriggerCheck[];
+  // Points a delta trigger could not evaluate because a leg had no delta (from checks).
   skippedPoints?: Array<{ type: TriggerType; points: number }>;
   summary: string;
+}
+
+export interface TriggerCheck {
+  triggerIndex: number; // Index into the triggers of this position or leg group
+  type: TriggerType;
+  // "notFired" only when every expected point was evaluated.
+  status: "fired" | "notFired" | "partlyChecked" | "notChecked";
+  evaluated: number; // Points at which the trigger's condition was really compared
+  expected: number; // Points up to where it fired, else the whole path (dteExit: to expiry)
+  note?: string; // What was not checked and why
+}
+
+/** What evaluateTrigger counts while it runs. */
+export interface EvaluationCount {
+  evaluated: number;
+  /** Set when a move could not be measured from the first point of the path. */
+  measuredFrom?: string;
 }
 
 export interface LegGroupConfig {
@@ -115,10 +133,10 @@ export interface LegGroupResult {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/** Parse "YYYY-MM-DD" to a Date at local midnight. */
+/** Parse "YYYY-MM-DD" to UTC midnight, so that every calendar day is 24 hours long. */
 function parseDate(dateStr: string): Date {
   const [y, m, d] = dateStr.split("-").map(Number);
-  return new Date(y, m - 1, d);
+  return new Date(Date.UTC(y, m - 1, d));
 }
 
 /** Extract date portion "YYYY-MM-DD" from timestamp "YYYY-MM-DD HH:MM". */
@@ -246,14 +264,14 @@ export function evaluateProfitAction(
   trigger: ExitTriggerConfig,
   pnlPath: PnlPoint[],
   _legs: ReplayLeg[],
-): { fireEvent: TriggerFireEvent | null; partialCloses: PartialClose[] } {
+): { fireEvent: TriggerFireEvent | null; partialCloses: PartialClose[]; evaluated: number } {
   const partialCloses: PartialClose[] = [];
 
   if (pnlPath.length === 0 || !trigger.steps?.length) {
-    return { fireEvent: null, partialCloses };
+    return { fireEvent: null, partialCloses, evaluated: 0 };
   }
   if (trigger.unit === "percent" && trigger.entryCost == null) {
-    return { fireEvent: null, partialCloses };
+    return { fireEvent: null, partialCloses, evaluated: 0 };
   }
 
   const scale = trigger.unit === "percent" ? Math.abs(trigger.entryCost!) : 1;
@@ -337,11 +355,12 @@ export function evaluateProfitAction(
           detail,
         },
         partialCloses,
+        evaluated: i + 1,
       };
     }
   }
 
-  return { fireEvent: null, partialCloses };
+  return { fireEvent: null, partialCloses, evaluated: pnlPath.length };
 }
 
 // ---------------------------------------------------------------------------
@@ -350,7 +369,8 @@ export function evaluateProfitAction(
 
 /**
  * Evaluate a single trigger against the full P&L path.
- * Returns the first point where it fires, or null.
+ * Returns the first point where it fires, or null. `count` receives the number of
+ * points at which the condition was really compared.
  *
  * For a leg group, `pnlPath` and `legs` hold the group only and `position` the
  * whole position (same points): positionDelta always reads the whole position's
@@ -361,7 +381,7 @@ export function evaluateTrigger(
   trigger: ExitTriggerConfig,
   pnlPath: PnlPoint[],
   legs: ReplayLeg[],
-  stats?: { skippedPoints: number },
+  count: EvaluationCount = { evaluated: 0 },
   position?: { pnlPath: PnlPoint[]; legs: ReplayLeg[] },
 ): TriggerFireEvent | null {
   if (pnlPath.length === 0) return null;
@@ -375,6 +395,12 @@ export function evaluateTrigger(
   let firstUnderlyingPrice: number | null = null;
   let firstVixPrice: number | null = null;
   let firstVix9dPrice: number | null = null;
+  // The starting point of a move counts once a second point has been compared with it.
+  let baselinePoints = 0;
+  const startMoveAt = (index: number): void => {
+    baselinePoints = 1;
+    if (index > 0) count.measuredFrom = pnlPath[index].timestamp;
+  };
 
   for (let i = 0; i < pnlPath.length; i++) {
     const point = pnlPath[i];
@@ -385,6 +411,8 @@ export function evaluateTrigger(
 
     let fired = false;
     let detail: string | undefined;
+    // Set where a condition is really compared, so a case that gives up counts nothing.
+    let evaluated = false;
 
     switch (type) {
       case "profitTarget": {
@@ -401,6 +429,7 @@ export function evaluateTrigger(
                 "threshold",
               )
             : toMoneyField(threshold, "threshold");
+        evaluated = true;
         if (pnl >= fromMoney(ptThresholdMoney)) {
           if (point.allLegsSync !== false) profitTargetHits++;
           if (profitTargetHits < requiredHits) break;
@@ -431,6 +460,7 @@ export function evaluateTrigger(
                 "threshold",
               )
             : toMoneyField(absThreshold, "threshold");
+        evaluated = true;
         if (pnl <= -fromMoney(slThresholdMoney)) {
           fired = true;
           detail =
@@ -442,7 +472,8 @@ export function evaluateTrigger(
       }
 
       case "trailingStop": {
-        const trailAmt = trigger.trailAmount ?? threshold;
+        // unit='percent' requires entryCost; if missing, cannot compute — no fire
+        if (trigger.unit === "percent" && trigger.entryCost == null) break;
         // The peak must be a real amount rather than the unarmed sentinel before
         // the exact P&L drop can be compared with the validated trail.
         const trailArmed = Number.isFinite(runningMaxPnl);
@@ -453,9 +484,15 @@ export function evaluateTrigger(
               "P&L dropdown",
             )
           : 0;
-        const trailMoney = toMoneyField(trailAmt, "trailAmount");
-        // trailAmount and threshold are used as DOLLARS here whatever `unit`
-        // says, so they are validated as dollars whatever `unit` says.
+        const trailMoney =
+          trigger.unit === "percent"
+            ? thresholdFromEntryCost(
+                toMoneyField(Math.abs(trigger.entryCost!), "entry cost"),
+                threshold,
+                "threshold",
+              )
+            : toMoneyField(trigger.trailAmount ?? threshold, "trailAmount");
+        evaluated = trailArmed;
         if (trailArmed && moneyAtLeast(dropdownMoney, trailMoney)) {
           const dropdown = fromMoney(dropdownMoney);
           fired = true;
@@ -470,6 +507,7 @@ export function evaluateTrigger(
         //  needs full-path context for partial close tracking, so we handle it
         //  by breaking out of the loop and evaluating the full path at once.)
         const paResult = evaluateProfitAction(trigger, pnlPath, legs);
+        count.evaluated = paResult.evaluated;
         return paResult.fireEvent;
       }
 
@@ -479,7 +517,8 @@ export function evaluateTrigger(
         const expiryDate = parseDate(trigger.expiry);
         const dte = calendarDaysBetween(pointDate, expiryDate);
         // Only fire if point is before/on expiry
-        if (pointDate <= expiryDate && dte <= threshold) {
+        evaluated = pointDate <= expiryDate;
+        if (evaluated && dte <= threshold) {
           fired = true;
           detail = `DTE ${dte} <= threshold ${threshold}`;
         }
@@ -491,6 +530,7 @@ export function evaluateTrigger(
         const pointDate = parseDate(extractDate(point.timestamp));
         const openDate = parseDate(trigger.openDate);
         const dit = calendarDaysBetween(openDate, pointDate);
+        evaluated = true;
         if (dit >= threshold) {
           fired = true;
           detail = `DIT ${dit} >= threshold ${threshold}`;
@@ -501,6 +541,7 @@ export function evaluateTrigger(
       case "clockTimeExit": {
         const clockTime = trigger.clockTime ?? "15:00";
         const pointTime = extractTime(point.timestamp);
+        evaluated = true;
         if (pointTime >= clockTime) {
           fired = true;
           detail = `Time ${pointTime} >= ${clockTime}`;
@@ -514,9 +555,11 @@ export function evaluateTrigger(
         if (price == null) break;
         if (firstUnderlyingPrice === null) {
           firstUnderlyingPrice = price;
+          startMoveAt(i);
           break; // Can't compute move on first price
         }
         const pctMove = ((price - firstUnderlyingPrice) / firstUnderlyingPrice) * 100;
+        evaluated = true;
         if (Math.abs(pctMove) >= threshold) {
           fired = true;
           detail = `Underlying moved ${pctMove.toFixed(2)}% (threshold ${threshold}%)`;
@@ -528,10 +571,8 @@ export function evaluateTrigger(
         const netDelta = position
           ? knownNetDelta(position.pnlPath[i], position.legs)
           : knownNetDelta(point, legs);
-        if (netDelta == null) {
-          if (stats) stats.skippedPoints++;
-          break;
-        }
+        if (netDelta == null) break;
+        evaluated = true;
         if (trigger.exitAbove != null) {
           if (netDelta > trigger.exitAbove) {
             fired = true;
@@ -550,20 +591,15 @@ export function evaluateTrigger(
       }
 
       case "perLegDelta": {
-        if (!point.legGreeks) {
-          if (stats) stats.skippedPoints++;
-          break;
-        }
+        if (!point.legGreeks) break;
         if (trigger.legIndex != null) {
           // Target a specific leg, counted over the whole position's legs
           const at = position ? position.pnlPath[i] : point;
           const leg = (position ? position.legs : legs)[trigger.legIndex];
           if (trigger.legIndex >= (at.legGreeks?.length ?? 0)) break;
           const rawDelta = legDeltaAt(at, trigger.legIndex, leg);
-          if (rawDelta == null) {
-            if (stats) stats.skippedPoints++;
-            break;
-          }
+          if (rawDelta == null) break;
+          evaluated = true;
           const legDelta = adjustLegDeltaForPosition(rawDelta, leg);
           if (trigger.exitAbove != null) {
             if (legDelta > trigger.exitAbove) {
@@ -584,9 +620,8 @@ export function evaluateTrigger(
           }
         } else {
           // No legIndex — iterate all legs with abs() (backward compat)
-          if (point.legGreeks.some((_, li) => legDeltaAt(point, li, legs[li]) == null)) {
-            if (stats) stats.skippedPoints++;
-          }
+          // A leg with a delta can still fire, but the point counts only with every leg's.
+          evaluated = !point.legGreeks.some((_, li) => legDeltaAt(point, li, legs[li]) == null);
           for (let li = 0; li < point.legGreeks.length; li++) {
             const rawDelta = legDeltaAt(point, li, legs[li]);
             if (rawDelta == null) continue;
@@ -608,9 +643,11 @@ export function evaluateTrigger(
         if (vix == null) break;
         if (firstVixPrice === null) {
           firstVixPrice = vix;
+          startMoveAt(i);
           break;
         }
         const pctMove = ((vix - firstVixPrice) / firstVixPrice) * 100;
+        evaluated = true;
         if (Math.abs(pctMove) >= threshold) {
           fired = true;
           detail = `VIX moved ${pctMove.toFixed(2)}% (threshold ${threshold}%)`;
@@ -624,9 +661,11 @@ export function evaluateTrigger(
         if (vix9d == null) break;
         if (firstVix9dPrice === null) {
           firstVix9dPrice = vix9d;
+          startMoveAt(i);
           break;
         }
         const pctMove = ((vix9d - firstVix9dPrice) / firstVix9dPrice) * 100;
+        evaluated = true;
         if (Math.abs(pctMove) >= threshold) {
           fired = true;
           detail = `VIX9D moved ${pctMove.toFixed(2)}% (threshold ${threshold}%)`;
@@ -642,6 +681,7 @@ export function evaluateTrigger(
         const ratio = vix9d / vix;
         // If threshold >= 1, fire when ratio >= threshold (contango deepening)
         // If threshold < 1, fire when ratio <= threshold (backwardation)
+        evaluated = true;
         const crosses = threshold >= 1 ? ratio >= threshold : ratio <= threshold;
         if (crosses) {
           fired = true;
@@ -656,6 +696,7 @@ export function evaluateTrigger(
         const mp = trigger.multiplier ?? 100;
         if (sw === 0) break;
         const slRatio = computeSLRatio(point, legs, sw, ct, mp);
+        evaluated = true;
         if (slRatio >= threshold) {
           fired = true;
           detail = `S/L ratio ${slRatio.toFixed(4)} >= threshold ${threshold}`;
@@ -674,8 +715,11 @@ export function evaluateTrigger(
         }
         if (initialSLRatio === null) {
           initialSLRatio = slRatio;
+          startMoveAt(i);
           break; // Can't compute change on first point
         }
+        if (initialSLRatio === 0) break; // No change can be measured from zero
+        evaluated = true;
         const pctMove = computeSLRatioMove(initialSLRatio, slRatio);
         if (crossesDirectionalMove(pctMove, threshold)) {
           fired = true;
@@ -685,6 +729,10 @@ export function evaluateTrigger(
       }
     }
 
+    if (evaluated) {
+      count.evaluated += 1 + baselinePoints;
+      baselinePoints = 0;
+    }
     if (fired) {
       return {
         type,
@@ -699,13 +747,122 @@ export function evaluateTrigger(
   return null;
 }
 
-function skippedSummary(
-  skipped: Array<{ type: TriggerType; points: number }>,
-  total: number,
-): string {
-  if (skipped.length === 0) return "";
-  const parts = skipped.map((s) => `${s.type} ${s.points} of ${total}`);
-  return ` Points skipped (a leg had no delta): ${parts.join(", ")}.`;
+/** Why points of a trigger could not be evaluated. */
+const NOT_EVALUATED: Partial<Record<TriggerType, string>> = {
+  positionDelta: "a leg had no delta",
+  perLegDelta: "a leg had no delta",
+  underlyingPriceMove: "points without an underlying minute price do not count",
+  vixMove: "points without a VIX minute price do not count",
+  vix9dMove: "points without a VIX9D minute price do not count",
+  vix9dVixRatio: "points without both a VIX9D and a VIX minute price do not count",
+  slRatioMove: "the S/L ratio started at 0",
+};
+const PRICE_MOVES = new Set<TriggerType>(["underlyingPriceMove", "vixMove", "vix9dMove"]);
+
+function checkOf(
+  trigger: ExitTriggerConfig,
+  triggerIndex: number,
+  pnlPath: PnlPoint[],
+  event: TriggerFireEvent | null,
+  count: EvaluationCount,
+): TriggerCheck {
+  const { type } = trigger;
+  const { evaluated } = count;
+  // After its expiry date a dteExit has nothing left to count down to.
+  const expected = event
+    ? event.index + 1
+    : type === "dteExit" && trigger.expiry
+      ? pnlPath.filter((p) => extractDate(p.timestamp) <= trigger.expiry!).length
+      : pnlPath.length;
+  const status = event
+    ? "fired"
+    : evaluated === 0
+      ? "notChecked"
+      : evaluated < expected
+        ? "partlyChecked"
+        : "notFired";
+
+  let note: string | undefined;
+  if (evaluated < expected || status === "notChecked") {
+    const how =
+      status === "notChecked"
+        ? "was not checked"
+        : status === "fired"
+          ? "fired but was not checked at every point before"
+          : "was only partly checked";
+    const why =
+      status === "notChecked" && PRICE_MOVES.has(type)
+        ? "a move needs stored minute prices at two points or more"
+        : (NOT_EVALUATED[type] ?? "it could not be evaluated");
+    note =
+      `${type} (triggers[${triggerIndex}]) ${how}: ${evaluated} of ${expected} points evaluated ` +
+      `(${why}).`;
+    if (count.measuredFrom && status !== "notChecked") {
+      note += ` Its move is measured from ${count.measuredFrom}, not from the first point.`;
+    }
+  }
+  return { triggerIndex, type, status, evaluated, expected, ...(note ? { note } : {}) };
+}
+
+/** Run every trigger over one path: the whole position's or a leg group's. */
+function runTriggers(
+  triggers: ExitTriggerConfig[],
+  pnlPath: PnlPoint[],
+  legs: ReplayLeg[],
+  position?: { pnlPath: PnlPoint[]; legs: ReplayLeg[] },
+): { events: TriggerFireEvent[]; checks: TriggerCheck[] } {
+  const events: TriggerFireEvent[] = [];
+  const checks = triggers.map((trigger, triggerIndex) => {
+    const count: EvaluationCount = { evaluated: 0 };
+    const event = evaluateTrigger(trigger, pnlPath, legs, count, position);
+    if (event) events.push(event);
+    return checkOf(trigger, triggerIndex, pnlPath, event, count);
+  });
+  events.sort((a, b) => a.index - b.index);
+  return { events, checks };
+}
+
+/** The released `skippedPoints` field: a view on the delta triggers' counts. */
+function skippedDeltaPoints(checks: TriggerCheck[]): ExitTriggerResult["skippedPoints"] {
+  const skipped = checks
+    .filter((c) => c.type === "positionDelta" || c.type === "perLegDelta")
+    .map((c) => ({ type: c.type, points: c.expected - c.evaluated }))
+    .filter((c) => c.points > 0);
+  return skipped.length > 0 ? skipped : undefined;
+}
+
+/** What the counts allow to be said when nothing fired. */
+function nothingFired(checks: TriggerCheck[], points: number, own: boolean): string {
+  if (checks.length === 0) return "No triggers were given.";
+  if (checks.every((c) => c.status === "notChecked")) return "No trigger could be checked.";
+  const across = ` across ${points} data points.`;
+  if (checks.some((c) => c.status !== "notFired")) {
+    return `No trigger fired where it could be checked${across}`;
+  }
+  return own ? `None of its own triggers fired${across}` : `No triggers fired${across}`;
+}
+
+function checkNotes(checks: TriggerCheck[]): string {
+  return checks.map((c) => (c.note ? ` ${c.note}` : "")).join("");
+}
+
+/** Compare the first trigger's P&L with the last point at or before the actual exit. */
+function compareActualExit(
+  pnlPath: PnlPoint[],
+  actualExitTimestamp: string | undefined,
+  first: TriggerFireEvent | null,
+): ExitTriggerResult["actualExit"] {
+  if (!actualExitTimestamp || !first) return undefined;
+  const point = pnlPath.filter((p) => p.timestamp <= actualExitTimestamp).pop();
+  if (!point) return undefined;
+  const pnlDifference = fromMoney(
+    addMoney(
+      toMoneyField(first.pnlAtFire, "trigger P&L"),
+      -toMoneyField(point.strategyPnl, "actual exit P&L"),
+      "exit P&L difference",
+    ),
+  );
+  return { timestamp: point.timestamp, pnl: point.strategyPnl, pnlDifference };
 }
 
 // ---------------------------------------------------------------------------
@@ -754,78 +911,19 @@ export function analyzeExitTriggers(config: {
 } {
   const { pnlPath, legs, triggers, actualExitTimestamp, legGroups } = config;
 
-  // Evaluate all triggers
-  const fireEvents: TriggerFireEvent[] = [];
-  const skippedPoints: Array<{ type: TriggerType; points: number }> = [];
-  let allPartialCloses: PartialClose[] = [];
-  for (const trigger of triggers) {
-    if (trigger.type === "profitAction") {
-      // Use the partial-close-aware helper for profitAction
-      const paResult = evaluateProfitAction(trigger, pnlPath, legs);
-      if (paResult.fireEvent) {
-        fireEvents.push(paResult.fireEvent);
-      }
-      if (paResult.partialCloses.length > 0) {
-        allPartialCloses = allPartialCloses.concat(paResult.partialCloses);
-      }
-    } else {
-      const stats = { skippedPoints: 0 };
-      const event = evaluateTrigger(trigger, pnlPath, legs, stats);
-      if (event) {
-        fireEvents.push(event);
-      }
-      if (stats.skippedPoints > 0) {
-        skippedPoints.push({ type: trigger.type, points: stats.skippedPoints });
-      }
-    }
-  }
-
-  // Sort by fire index (earliest first)
-  fireEvents.sort((a, b) => a.index - b.index);
-
-  const firstToFire = fireEvents.length > 0 ? fireEvents[0] : null;
-
-  // Actual exit comparison
-  let actualExit: ExitTriggerResult["actualExit"];
-  if (actualExitTimestamp && firstToFire) {
-    // Find closest point to actualExitTimestamp
-    let closestIdx = 0;
-    let closestDist = Infinity;
-    for (let i = 0; i < pnlPath.length; i++) {
-      // Simple string comparison — timestamps are lexicographically ordered
-      const dist = Math.abs(pnlPath[i].timestamp.localeCompare(actualExitTimestamp));
-      if (pnlPath[i].timestamp === actualExitTimestamp) {
-        closestIdx = i;
-        break;
-      }
-      if (dist < closestDist) {
-        closestDist = dist;
-        closestIdx = i;
-      }
-    }
-    // Fallback: use last point if actualExitTimestamp is after all points
-    if (actualExitTimestamp > pnlPath[pnlPath.length - 1].timestamp) {
-      closestIdx = pnlPath.length - 1;
-    }
-    const actualPnl = pnlPath[closestIdx].strategyPnl;
-    const pnlDifference = fromMoney(
-      addMoney(
-        toMoneyField(firstToFire.pnlAtFire, "trigger P&L"),
-        -toMoneyField(actualPnl, "actual exit P&L"),
-        "exit P&L difference",
-      ),
-    );
-    actualExit = {
-      timestamp: pnlPath[closestIdx].timestamp,
-      pnl: actualPnl,
-      pnlDifference,
-    };
-  }
+  const { events: fireEvents, checks } = runTriggers(triggers, pnlPath, legs);
+  const allPartialCloses = triggers
+    .filter((t) => t.type === "profitAction")
+    .flatMap((t) => evaluateProfitAction(t, pnlPath, legs).partialCloses);
+  const firstToFire = fireEvents[0] ?? null;
+  const actualExit = compareActualExit(pnlPath, actualExitTimestamp, firstToFire);
 
   // Build summary
   let summary: string;
   if (!firstToFire) {
-    summary = `No triggers fired across ${pnlPath.length} data points.`;
+    // With leg groups this speaks for the whole position's own triggers only.
+    const own = !!legGroups?.length;
+    summary = (own ? "Whole position: " : "") + nothingFired(checks, pnlPath.length, own);
   } else if (actualExit) {
     // Zero is neither better nor worse. Reporting an identical exit as "$0.00
     // worse" is a false statement about the trade.
@@ -844,14 +942,15 @@ export function analyzeExitTriggers(config: {
       `${firstToFire.type} fired first at ${firstToFire.firedAt} (P&L $${firstToFire.pnlAtFire.toFixed(2)}). ` +
       `${fireEvents.length} trigger(s) fired total.`;
   }
-  summary += skippedSummary(skippedPoints, pnlPath.length);
+  summary += checkNotes(checks);
 
   const overall: ExitTriggerResult = {
     triggers: fireEvents,
     firstToFire,
     actualExit,
     partialCloses: allPartialCloses.length > 0 ? allPartialCloses : undefined,
-    skippedPoints: skippedPoints.length > 0 ? skippedPoints : undefined,
+    checks,
+    skippedPoints: skippedDeltaPoints(checks),
     summary,
   };
 
@@ -873,61 +972,24 @@ export function analyzeExitTriggers(config: {
       // Build group legs subset
       const groupLegs = group.legIndices.map((li) => legs[li]);
 
-      // Evaluate per-group triggers
-      const groupFireEvents: TriggerFireEvent[] = [];
-      const groupSkipped: Array<{ type: TriggerType; points: number }> = [];
-      for (const trigger of group.triggers) {
-        const stats = { skippedPoints: 0 };
-        const event = evaluateTrigger(trigger, groupPath, groupLegs, stats, { pnlPath, legs });
-        if (event) groupFireEvents.push(event);
-        if (stats.skippedPoints > 0) {
-          groupSkipped.push({ type: trigger.type, points: stats.skippedPoints });
-        }
-      }
-      groupFireEvents.sort((a, b) => a.index - b.index);
-
-      const groupFirstToFire = groupFireEvents.length > 0 ? groupFireEvents[0] : null;
-
-      // Actual exit for group
-      let groupActualExit: ExitTriggerResult["actualExit"];
-      if (actualExitTimestamp && groupFirstToFire) {
-        let closestIdx = pnlPath.length - 1;
-        for (let i = 0; i < pnlPath.length; i++) {
-          if (pnlPath[i].timestamp === actualExitTimestamp) {
-            closestIdx = i;
-            break;
-          }
-        }
-        if (actualExitTimestamp > pnlPath[pnlPath.length - 1].timestamp) {
-          closestIdx = pnlPath.length - 1;
-        }
-        const actualGroupPnl = groupPnlArr[closestIdx];
-        const pnlDifference = fromMoney(
-          addMoney(
-            toMoneyField(groupFirstToFire.pnlAtFire, "group trigger P&L"),
-            -toMoneyField(actualGroupPnl, "group actual exit P&L"),
-            "group exit P&L difference",
-          ),
-        );
-        groupActualExit = {
-          timestamp: pnlPath[closestIdx].timestamp,
-          pnl: actualGroupPnl,
-          pnlDifference,
-        };
-      }
-
-      const groupSummary = groupFirstToFire
-        ? `${group.label}: ${groupFirstToFire.type} fired at ${groupFirstToFire.firedAt} (group P&L $${groupFirstToFire.pnlAtFire.toFixed(2)})`
-        : `${group.label}: No triggers fired.`;
+      const { events, checks: groupChecks } = runTriggers(group.triggers, groupPath, groupLegs, {
+        pnlPath,
+        legs,
+      });
+      const first = events[0] ?? null;
+      const headline = first
+        ? `${first.type} fired at ${first.firedAt} (group P&L $${first.pnlAtFire.toFixed(2)}).`
+        : nothingFired(groupChecks, pnlPath.length, true);
 
       return {
         label: group.label,
         result: {
-          triggers: groupFireEvents,
-          firstToFire: groupFirstToFire,
-          actualExit: groupActualExit,
-          skippedPoints: groupSkipped.length > 0 ? groupSkipped : undefined,
-          summary: groupSummary + skippedSummary(groupSkipped, pnlPath.length),
+          triggers: events,
+          firstToFire: first,
+          actualExit: compareActualExit(groupPath, actualExitTimestamp, first),
+          checks: groupChecks,
+          skippedPoints: skippedDeltaPoints(groupChecks),
+          summary: `${group.label}: ${headline}${checkNotes(groupChecks)}`,
         },
         groupPnl: groupPnlArr,
       };

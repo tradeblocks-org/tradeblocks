@@ -159,8 +159,47 @@ Delta triggers in `analyze_exit_triggers` and `batch_exit_analysis` take either 
 - Deltas are position deltas: a short leg's delta has the opposite sign of the
   option's.
 
-`batch_exit_analysis` evaluates the whole position and refuses `leg_groups`. Use
-`analyze_exit_triggers` on one trade at a time for leg-group triggers.
+Every input is checked before anything is calculated, first on its own and then against
+the position. An input that would not be used is refused with the reason:
+
+- A field that the trigger type does not use, a missing field it needs, or an unknown
+  key. `dteExit` needs `expiry`, `ditExit` needs `openDate`, `slRatioThreshold` and
+  `slRatioMove` need `spreadWidth`, and `profitAction` needs `steps`.
+- A value that cannot mean anything: a date or time that does not exist or is not
+  written as `YYYY-MM-DD` or `HH:MM`, `contracts` below 1, or a level at which the
+  trigger would fire at once or never, such as a trail of 0.
+- A question this position cannot answer: a leg it does not have, a leg group with no
+  leg or the same leg twice, two groups with one label, an S/L ratio trigger without a short leg, a percentage of
+  an entry cost of 0, an `expiry` before or an `openDate` after the first point, or an
+  `actual_exit_timestamp` outside the replayed days.
+
+Three inputs are accepted without effect: `threshold` on `clockTimeExit` and
+`profitAction`, `unit: "dollar"` on any trigger, and `format` in `analyze_exit_triggers`.
+
+With `unit: "percent"`, the level of `profitTarget`, `stopLoss`, `trailingStop` and the
+`profitAction` steps is a fraction of the entry cost or credit (0.5 = 50%).
+`trailAmount` is always in dollars and replaces `threshold`.
+
+`analyze_exit_triggers` lists in `checks`, for the position and per leg group, how many
+points each trigger evaluated out of how many it should have. The text says that nothing
+fired only when every trigger was evaluated at every point. `partlyChecked` and
+`notChecked` do not mean that a trigger did not fire: a price or VIX trigger needs stored
+minute prices, and a delta trigger needs the delta of every live leg it reads. When the
+first prices are missing, a move is measured from the first point that has one, and the
+note says so. `actual_exit_timestamp` is compared at the last point at or before it.
+
+`batch_exit_analysis` takes the same triggers with these differences. For what it
+refuses, use `analyze_exit_triggers` on one trade at a time.
+
+- It evaluates the whole position and refuses `leg_groups`.
+- It refuses `underlyingPriceMove`, `vixMove`, `vix9dMove` and `vix9dVixRatio`, because
+  it loads no underlying or VIX prices, and `dteExit`, because one `expiry` cannot fit
+  every trade.
+- `ditExit` counts from each trade's own open date; `openDate` is refused.
+- A trade that cannot answer the policy, for example without the leg that `legIndex`
+  names, is listed in `skippedTrades` and not counted.
+- With `format: "full"`, a trade lists the triggers that were not evaluated at every point
+  in `notFullyChecked`. The summary counts such trades among the "noTrigger" ones.
 
 For `analyze_exit_triggers` in explicit-leg mode (`legs[]`), pass `open_time` and `close_time` (`HH:MM ET`) when entry or close times are known so triggers are evaluated strictly inside `[open_time, close_time]` on `open_date` through `close_date`. When either clock is omitted, full `open_date`/`close_date` bars are screened for backward compatibility and the response includes `clockNote` (also appended to the text summary) naming the omitted clock(s). In tradelog mode (`block_id` + `trade_index`), entry and close times are auto-resolved from the trade log and `clockNote` is omitted.
 

@@ -7,6 +7,7 @@ import {
 } from "../../src/utils/exit-triggers.ts";
 import type { PnlPoint, ReplayLeg } from "../../src/utils/trade-replay.ts";
 import type { GreeksResult } from "../../src/utils/black-scholes.ts";
+import { execFileSync } from "node:child_process";
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -1307,7 +1308,7 @@ describe("delta triggers with a leg that has no delta", () => {
     expect(evaluateTrigger(trigger, path, legs)).toBeNull();
     const { overall } = analyzeExitTriggers({ pnlPath: path, legs, triggers: [trigger] });
     expect(overall.skippedPoints).toEqual([{ type: "positionDelta", points: 3 }]);
-    expect(overall.summary).toContain("positionDelta 3 of 3");
+    expect(overall.summary).toContain("0 of 3 points evaluated (a leg had no delta)");
   });
 
   it("skips a point where one leg has no delta instead of using the other legs alone", () => {
@@ -1322,10 +1323,10 @@ describe("delta triggers with a leg that has no delta", () => {
       ],
     });
     const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitAbove: 0.5 };
-    const stats = { skippedPoints: 0 };
+    const stats = { evaluated: 0 };
     const result = evaluateTrigger(trigger, path, legs, stats);
     expect(result!.index).toBe(2);
-    expect(stats.skippedPoints).toBe(1);
+    expect(stats.evaluated).toBe(2);
   });
 
   it("perLegDelta does not read a missing leg delta as 0", () => {
@@ -1341,9 +1342,9 @@ describe("delta triggers with a leg that has no delta", () => {
       legIndex: 0,
       exitBelow: 0.1,
     };
-    const stats = { skippedPoints: 0 };
+    const stats = { evaluated: 0 };
     expect(evaluateTrigger(trigger, path, legs, stats)).toBeNull();
-    expect(stats.skippedPoints).toBe(2);
+    expect(stats.evaluated).toBe(0);
   });
 });
 
@@ -1372,10 +1373,10 @@ describe("delta triggers after a leg's expiry date", () => {
         [none, back(-0.6)],
       ],
     });
-    const stats = { skippedPoints: 0 };
+    const stats = { evaluated: 0 };
     const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitBelow: -0.5 };
     expect(evaluateTrigger(trigger, path, legs, stats)!.index).toBe(1);
-    expect(stats.skippedPoints).toBe(0);
+    expect(stats.evaluated).toBe(2);
   });
 
   it("a missing delta on the expiry date itself is still missing", () => {
@@ -1384,18 +1385,18 @@ describe("delta triggers after a leg's expiry date", () => {
       deltas: [-0.6],
       legGreeks: [[none, back(-0.6)]],
     });
-    const stats = { skippedPoints: 0 };
+    const stats = { evaluated: 0 };
     const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitBelow: -0.5 };
     expect(evaluateTrigger(trigger, path, legs, stats)).toBeNull();
-    expect(stats.skippedPoints).toBe(1);
+    expect(stats.evaluated).toBe(0);
   });
 
   it("a live leg without a delta is still missing after the other leg expired", () => {
     const path = buildTestPath([0], { startTime: dayAfter, legGreeks: [[none, none]] });
-    const stats = { skippedPoints: 0 };
+    const stats = { evaluated: 0 };
     const trigger: ExitTriggerConfig = { type: "positionDelta", threshold: 0, exitBelow: 0.5 };
     expect(evaluateTrigger(trigger, path, legs, stats)).toBeNull();
-    expect(stats.skippedPoints).toBe(1);
+    expect(stats.evaluated).toBe(0);
   });
 
   it("perLegDelta reads an expired leg as 0, by index and over all legs", () => {
@@ -1404,7 +1405,7 @@ describe("delta triggers after a leg's expiry date", () => {
       deltas: [-0.6],
       legGreeks: [[none, back(-0.6)]],
     });
-    const stats = { skippedPoints: 0 };
+    const stats = { evaluated: 0 };
     const byIndex: ExitTriggerConfig = {
       type: "perLegDelta",
       threshold: 0,
@@ -1413,14 +1414,14 @@ describe("delta triggers after a leg's expiry date", () => {
     };
     expect(evaluateTrigger(byIndex, path, legs, stats)!.index).toBe(0);
     expect(evaluateTrigger({ type: "perLegDelta", threshold: 0.9 }, path, legs, stats)).toBeNull();
-    expect(stats.skippedPoints).toBe(0);
+    expect(stats.evaluated).toBe(2);
   });
 
-  it("counts perLegDelta points without any greeks as skipped", () => {
-    const stats = { skippedPoints: 0 };
+  it("does not count perLegDelta points without any greeks", () => {
+    const stats = { evaluated: 0 };
     const path = buildTestPath([0, 1], { startTime: dayAfter });
     expect(evaluateTrigger({ type: "perLegDelta", threshold: 0.5 }, path, legs, stats)).toBeNull();
-    expect(stats.skippedPoints).toBe(2);
+    expect(stats.evaluated).toBe(0);
   });
 });
 
@@ -1468,7 +1469,7 @@ describe("positionDelta in a leg group", () => {
     const below = groupResult(path, { exitBelow: 0.1 });
     expect(below.firstToFire).toBeNull();
     expect(below.skippedPoints).toEqual([{ type: "positionDelta", points: 1 }]);
-    expect(below.summary).toContain("positionDelta 1 of 2");
+    expect(below.summary).toContain("1 of 2 points evaluated (a leg had no delta)");
     expect(groupResult(path, { exitAbove: 0.5 }).firstToFire!.index).toBe(1);
   });
 
@@ -1488,5 +1489,113 @@ describe("positionDelta in a leg group", () => {
     expect(at(none).skippedPoints).toEqual([{ type: "positionDelta", points: 1 }]);
     // With the live leg priced, the expired one counts as 0 and the trigger runs.
     expect(at(withDelta(-0.4), [-0.4]).firstToFire!.index).toBe(0);
+  });
+});
+
+describe("day counts across a clock change", () => {
+  // US clocks go forward on Sunday 2026-03-08. The time zone of a process is fixed when
+  // it starts, so this runs in a child process and works on a UTC machine too.
+  const moduleUrl = new URL("../../src/utils/exit-triggers.ts", import.meta.url).href;
+  const fires = (timezone: string, trigger: Record<string, unknown>, date: string): boolean => {
+    const script = `
+      import { evaluateTrigger } from ${JSON.stringify(moduleUrl)};
+      const path = [{ timestamp: "${date} 09:32", strategyPnl: 0, legPrices: [] }];
+      const offset = new Date(2026, 6, 1).getTimezoneOffset();
+      console.log(JSON.stringify([offset, evaluateTrigger(${JSON.stringify(trigger)}, path, []) !== null]));`;
+    const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, TZ: timezone, NODE_OPTIONS: "" },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const [offset, fired] = JSON.parse(output) as [number, boolean];
+    expect(offset).toBe(timezone === "UTC" ? 0 : 300);
+    return fired;
+  };
+
+  it.each(["America/Chicago", "UTC"])("counts Friday to Monday as 3 days in %s", (timezone) => {
+    const dit = { type: "ditExit", threshold: 3, openDate: "2026-03-06" };
+    expect(fires(timezone, dit, "2026-03-09")).toBe(true);
+    const dte = { type: "dteExit", threshold: 2, expiry: "2026-03-09" };
+    expect(fires(timezone, dte, "2026-03-06")).toBe(false);
+  });
+});
+
+describe("the actual exit comparison", () => {
+  const compare = (actualExitTimestamp: string) =>
+    analyzeExitTriggers({
+      // 09:30, 09:31, 09:32 and, after a gap, 09:40
+      pnlPath: buildTestPath([0, 50, 100, -40]).map((p, i) =>
+        i === 3 ? { ...p, timestamp: "2026-01-05 09:40" } : p,
+      ),
+      legs: DEFAULT_LEGS,
+      triggers: [{ type: "stopLoss", threshold: 10 }],
+      actualExitTimestamp,
+    }).overall.actualExit;
+
+  it("uses the last point at or before the exit when no point has its minute", () => {
+    expect(compare("2026-01-05 09:35")).toMatchObject({
+      timestamp: "2026-01-05 09:32",
+      pnl: 100,
+      pnlDifference: -140,
+    });
+    expect(compare("2026-01-05 09:31")!.timestamp).toBe("2026-01-05 09:31");
+    expect(compare("2026-01-05 15:00")!.timestamp).toBe("2026-01-05 09:40");
+    expect(compare("2026-01-05 09:00")).toBeUndefined();
+  });
+});
+
+describe("how far each trigger was checked", () => {
+  const check = (trigger: ExitTriggerConfig, path: PnlPoint[]) =>
+    analyzeExitTriggers({ pnlPath: path, legs: DEFAULT_LEGS, triggers: [trigger] }).overall
+      .checks[0];
+  const path = buildTestPath([0, 10, 20], { deltas: [0.1, 0.1, 0.1] });
+
+  it("counts every point of a trigger that did not fire, and up to where it fired", () => {
+    const stop: ExitTriggerConfig = { type: "stopLoss", threshold: 100 };
+    expect(check(stop, path)).toEqual({
+      triggerIndex: 0,
+      type: "stopLoss",
+      status: "notFired",
+      evaluated: 3,
+      expected: 3,
+    });
+    const target: ExitTriggerConfig = { type: "profitTarget", threshold: 10, requiredHits: 1 };
+    expect(check(target, path)).toMatchObject({ status: "fired", evaluated: 2, expected: 2 });
+    const action: ExitTriggerConfig = {
+      type: "profitAction",
+      threshold: 0,
+      steps: [{ armAt: 500, stopAt: 0 }],
+    };
+    expect(check(action, path)).toMatchObject({ status: "notFired", evaluated: 3, expected: 3 });
+  });
+
+  it("does not expect a dteExit to count past its expiry", () => {
+    const days = ["2026-01-05 09:30", "2026-01-06 09:30", "2026-01-07 09:30"];
+    const dated = path.map((p, i) => ({ ...p, timestamp: days[i] }));
+    const dte: ExitTriggerConfig = { type: "dteExit", threshold: -1, expiry: "2026-01-06" };
+    expect(check(dte, dated)).toMatchObject({ status: "notFired", evaluated: 2, expected: 2 });
+  });
+
+  it.each([
+    { type: "underlyingPriceMove", threshold: 1 },
+    { type: "dteExit", threshold: 1 },
+    { type: "stopLoss", threshold: 1, unit: "percent" },
+    { type: "slRatioThreshold", threshold: 1 },
+    { type: "profitAction", threshold: 0 },
+  ] as ExitTriggerConfig[])("reports $type without what it needs as not checked", (trigger) => {
+    const result = analyzeExitTriggers({ pnlPath: path, legs: DEFAULT_LEGS, triggers: [trigger] });
+    expect(result.overall.checks[0]).toMatchObject({ status: "notChecked", evaluated: 0 });
+    expect(result.overall.summary).toContain("No trigger could be checked.");
+  });
+
+  it("cannot measure an S/L ratio move that starts at 0", () => {
+    const free = buildTestPath([0, 1], {
+      legPrices: [
+        [0, 1],
+        [5, 1],
+      ],
+    });
+    const move: ExitTriggerConfig = { type: "slRatioMove", threshold: 0.5, spreadWidth: 10 };
+    expect(check(move, free)).toMatchObject({ status: "notChecked", evaluated: 0, expected: 2 });
   });
 });
