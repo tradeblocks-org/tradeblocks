@@ -58,7 +58,7 @@ export interface ExitTriggerConfig {
   clockTime?: string; // "HH:MM" for clockTimeExit (threshold ignored)
   trailAmount?: number; // Dollar trail for trailingStop
   // Directional delta fields (per-leg directional exits):
-  legIndex?: number; // 0-based leg index for perLegDelta — targets specific leg
+  legIndex?: number; // perLegDelta: 0-based index into the position's legs, inside leg groups too
   exitAbove?: number; // Fire when value > exitAbove (directional, no abs)
   exitBelow?: number; // Fire when value < exitBelow (directional, no abs)
   // Data maps for triggers needing external prices:
@@ -354,7 +354,8 @@ export function evaluateProfitAction(
  *
  * For a leg group, `pnlPath` and `legs` hold the group only and `position` the
  * whole position (same points): positionDelta always reads the whole position's
- * net delta, so it needs every leg of it, not only the group's.
+ * net delta, so it needs every leg of it, not only the group's, and legIndex
+ * counts the position's legs.
  */
 export function evaluateTrigger(
   trigger: ExitTriggerConfig,
@@ -554,14 +555,16 @@ export function evaluateTrigger(
           break;
         }
         if (trigger.legIndex != null) {
-          // Target a specific leg
-          if (trigger.legIndex >= point.legGreeks.length) break;
-          const rawDelta = legDeltaAt(point, trigger.legIndex, legs[trigger.legIndex]);
+          // Target a specific leg, counted over the whole position's legs
+          const at = position ? position.pnlPath[i] : point;
+          const leg = (position ? position.legs : legs)[trigger.legIndex];
+          if (trigger.legIndex >= (at.legGreeks?.length ?? 0)) break;
+          const rawDelta = legDeltaAt(at, trigger.legIndex, leg);
           if (rawDelta == null) {
             if (stats) stats.skippedPoints++;
             break;
           }
-          const legDelta = adjustLegDeltaForPosition(rawDelta, legs[trigger.legIndex]);
+          const legDelta = adjustLegDeltaForPosition(rawDelta, leg);
           if (trigger.exitAbove != null) {
             if (legDelta > trigger.exitAbove) {
               fired = true;
@@ -590,7 +593,8 @@ export function evaluateTrigger(
             const legDelta = adjustLegDeltaForPosition(rawDelta, legs[li]);
             if (Math.abs(legDelta) >= threshold) {
               fired = true;
-              detail = `Leg ${li} delta ${legDelta.toFixed(4)} >= threshold ${threshold}`;
+              const legNumber = position ? position.legs.indexOf(legs[li]) : li;
+              detail = `Leg ${legNumber} delta ${legDelta.toFixed(4)} >= threshold ${threshold}`;
               break;
             }
           }

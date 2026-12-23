@@ -12,7 +12,6 @@ import {
   analyzeExitTriggers,
   type ExitTriggerConfig,
   type TriggerType,
-  type LegGroupConfig,
   type PartialClose,
 } from "./exit-triggers.ts";
 import type { PnlPoint, ReplayLeg } from "./trade-replay.ts";
@@ -26,8 +25,6 @@ export type BaselineMode = "actual" | "holdToEnd";
 export interface BatchExitConfig {
   /** Triggers to evaluate as candidate exit policy. */
   candidatePolicy: ExitTriggerConfig[];
-  /** Optional per-group triggers (passed through to analyzeExitTriggers). */
-  legGroups?: LegGroupConfig[];
   /** Baseline mode: 'actual' uses tradelog P&L, 'holdToEnd' uses last path point. */
   baselineMode: BaselineMode;
   /** Output density: 'summary' omits per-trade breakdown; 'full' includes it. */
@@ -342,7 +339,7 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
     };
   }
 
-  const { candidatePolicy, legGroups, baselineMode, format } = config;
+  const { candidatePolicy, baselineMode, format } = config;
 
   const perTradeResults: TradeExitResult[] = trades.map((trade) => {
     const { pnlPath, legs, actualPnl, tradeIndex, dateOpened, entryCost } = trade;
@@ -356,20 +353,11 @@ export function analyzeBatch(trades: TradeInput[], config: BatchExitConfig): Bat
       entryCost,
     }));
 
-    const legGroupsWithCost = legGroups?.map((group) => ({
-      ...group,
-      triggers: group.triggers.map((trigger) => ({
-        ...trigger,
-        entryCost,
-      })),
-    }));
-
     // Run exit trigger analysis with candidate policy
     const analysisResult = analyzeExitTriggers({
       pnlPath,
       legs,
       triggers: triggersWithCost,
-      legGroups: legGroupsWithCost,
     });
 
     const { firstToFire, partialCloses, skippedPoints } = analysisResult.overall;
