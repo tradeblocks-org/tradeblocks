@@ -14,6 +14,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import { handleReplayTrade } from "./replay.ts";
+import { exitTriggerSchema } from "./shared/exit-trigger-schema.ts";
 import type { MarketStores } from "../market/stores/index.ts";
 import {
   analyzeExitTriggers,
@@ -23,63 +24,6 @@ import {
 import { decomposeGreeks, type LegGroupDef } from "../utils/greeks-decomposition.ts";
 import { markPrice } from "../utils/trade-replay.ts";
 import { addMoney, fromMoney, toMoneyField, type Money } from "../utils/money.ts";
-
-// ---------------------------------------------------------------------------
-// Shared trigger type enum
-// ---------------------------------------------------------------------------
-
-const triggerTypeEnum = z.enum([
-  "profitTarget",
-  "stopLoss",
-  "trailingStop",
-  "profitAction",
-  "dteExit",
-  "ditExit",
-  "clockTimeExit",
-  "underlyingPriceMove",
-  "positionDelta",
-  "perLegDelta",
-  "vixMove",
-  "vix9dMove",
-  "vix9dVixRatio",
-  "slRatioThreshold",
-  "slRatioMove",
-]);
-
-const triggerConfigSchema = z.object({
-  type: triggerTypeEnum,
-  threshold: z.number(),
-  unit: z.enum(["percent", "dollar"]).default("dollar").optional(),
-  expiry: z.string().optional(),
-  openDate: z.string().optional(),
-  clockTime: z.string().optional(),
-  trailAmount: z.number().optional(),
-  steps: z
-    .array(
-      z.object({
-        armAt: z.number(),
-        stopAt: z.number(),
-        closeAllocationPct: z
-          .number()
-          .min(0)
-          .max(1)
-          .optional()
-          .describe("Fraction of REMAINING position to close at this milestone (0-1)"),
-      }),
-    )
-    .optional(),
-  spreadWidth: z.number().optional(),
-  contracts: z.number().optional(),
-  legIndex: z
-    .number()
-    .optional()
-    .describe("0-based leg index for perLegDelta — targets specific leg"),
-  exitAbove: z.number().optional().describe("Fire when value exceeds this (directional, no abs)"),
-  exitBelow: z
-    .number()
-    .optional()
-    .describe("Fire when value drops below this (directional, no abs)"),
-});
 
 // ---------------------------------------------------------------------------
 // Leg schema (shared between both tools)
@@ -125,7 +69,7 @@ export const analyzeExitTriggersSchema = z.object({
     ),
   multiplier: z.number().default(100),
 
-  triggers: z.array(triggerConfigSchema).describe("Exit triggers to evaluate against the P&L path"),
+  triggers: z.array(exitTriggerSchema).describe("Exit triggers to evaluate against the P&L path"),
 
   actual_exit_timestamp: z
     .string()
@@ -137,7 +81,7 @@ export const analyzeExitTriggersSchema = z.object({
       z.object({
         label: z.string(),
         leg_indices: z.array(z.number()),
-        triggers: z.array(triggerConfigSchema),
+        triggers: z.array(exitTriggerSchema),
       }),
     )
     .optional()
@@ -307,6 +251,17 @@ export async function handleAnalyzeExitTriggers(
     leg_groups,
   } = params;
 
+  for (const group of leg_groups ?? []) {
+    for (const { legIndex } of group.triggers) {
+      if (legIndex !== undefined && !group.leg_indices.includes(legIndex)) {
+        throw new Error(
+          `leg group "${group.label}": legIndex ${legIndex} is not one of its leg_indices ` +
+            `[${group.leg_indices.join(", ")}]. legIndex counts the position's legs, not the group's.`,
+        );
+      }
+    }
+  }
+
   // 1. Run replay to get full P&L path with greeks
   const replayResult = await handleReplayTrade(
     {
@@ -329,6 +284,15 @@ export async function handleAnalyzeExitTriggers(
 
   const pnlPath = replayResult.pnlPath;
   const replayLegs = replayResult.legs;
+
+  for (const { legIndex } of [...triggers, ...(leg_groups ?? []).flatMap((g) => g.triggers)]) {
+    if (legIndex !== undefined && legIndex >= replayLegs.length) {
+      throw new Error(
+        `legIndex ${legIndex} does not exist: the position has ${replayLegs.length} leg(s), ` +
+          `numbered from 0.`,
+      );
+    }
+  }
 
   let entryCostMoney: Money = 0;
   for (const leg of replayLegs) {
@@ -373,46 +337,23 @@ export async function handleAnalyzeExitTriggers(
     underlyingPrices = await fetchPriceMap(stores, underlyingTicker, firstDate, lastDate);
   }
 
-  // 4. Map tool trigger params to ExitTriggerConfig[] with data maps
-  const exitTriggers: ExitTriggerConfig[] = triggers.map((t) => ({
-    type: t.type,
-    threshold: t.threshold,
-    unit: t.unit,
+  // 4. Add the entry cost and data maps to each trigger, inside leg groups too.
+  //    Spreading the input keeps every field it accepts.
+  const toConfig = (t: z.infer<typeof exitTriggerSchema>): ExitTriggerConfig => ({
+    ...t,
     entryCost,
-    expiry: t.expiry,
-    openDate: t.openDate,
-    clockTime: t.clockTime,
-    trailAmount: t.trailAmount,
-    steps: t.steps,
-    spreadWidth: t.spreadWidth,
-    contracts: t.contracts,
     multiplier,
     underlyingPrices,
     vixPrices,
     vix9dPrices,
-  }));
+  });
+  const exitTriggers = triggers.map(toConfig);
 
   // 5. Map leg groups with their triggers
   const legGroupConfigs: LegGroupConfig[] | undefined = leg_groups?.map((g) => ({
     label: g.label,
     legIndices: g.leg_indices,
-    triggers: g.triggers.map((t) => ({
-      type: t.type,
-      threshold: t.threshold,
-      unit: t.unit,
-      entryCost,
-      expiry: t.expiry,
-      openDate: t.openDate,
-      clockTime: t.clockTime,
-      trailAmount: t.trailAmount,
-      steps: t.steps,
-      spreadWidth: t.spreadWidth,
-      contracts: t.contracts,
-      multiplier,
-      underlyingPrices,
-      vixPrices,
-      vix9dPrices,
-    })),
+    triggers: g.triggers.map(toConfig),
   }));
 
   // 6. Run the pure analysis engine

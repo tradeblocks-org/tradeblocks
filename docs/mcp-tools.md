@@ -105,8 +105,8 @@ How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks
   `positionDelta` and `perLegDelta` and counted in `skippedPoints`, also in
   `batch_exit_analysis`. `positionDelta` in a leg group reads the whole position's
   net delta, so it skips the point when any live leg has none, also one outside the
-  group. `batch_exit_analysis` does not report leg-group results. "No trigger" with
-  skipped points does not mean the threshold was never crossed.
+  group. "No trigger" with skipped points does not mean the threshold was never
+  crossed.
 
 Not every tool returns these details:
 
@@ -145,6 +145,22 @@ argument to `replay_trade` or any MCP tool; their interfaces are unchanged.
 | `batch_exit_analysis`   | Screen exit policies on a sample of up to 200 trades using cached quotes. Returns aggregate statistics with per-trigger attribution; trades with missing data are skipped. Confirm a surviving exit policy in a native Option Omega backtest.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 All exit tools read cached option-leg quotes via QuoteStore and underlying bars via SpotStore only — no provider subscription is required if data is pre-loaded. Missing data must be backfilled explicitly with the data-pipeline tools.
+
+Delta triggers in `analyze_exit_triggers` and `batch_exit_analysis` take either a
+`threshold`, compared with the absolute delta, or one signed bound:
+
+- `exitAbove` or `exitBelow` replaces `threshold`. Leave `threshold` out (0 is
+  accepted). Any other `threshold` next to a bound, and both bounds together, are
+  refused; use two triggers, of which the first to fire counts.
+- `legIndex` belongs to `perLegDelta` and is required there with a bound. It counts
+  the position's legs from 0, also inside a leg group, where it must be one of the
+  group's `leg_indices`. `analyze_exit_triggers` refuses a leg the position does not
+  have.
+- Deltas are position deltas: a short leg's delta has the opposite sign of the
+  option's.
+
+`batch_exit_analysis` evaluates the whole position and refuses `leg_groups`. Use
+`analyze_exit_triggers` on one trade at a time for leg-group triggers.
 
 For `analyze_exit_triggers` in explicit-leg mode (`legs[]`), pass `open_time` and `close_time` (`HH:MM ET`) when entry or close times are known so triggers are evaluated strictly inside `[open_time, close_time]` on `open_date` through `close_date`. When either clock is omitted, full `open_date`/`close_date` bars are screened for backward compatibility and the response includes `clockNote` (also appended to the text summary) naming the omitted clock(s). In tradelog mode (`block_id` + `trade_index`), entry and close times are auto-resolved from the trade log and `clockNote` is omitted.
 

@@ -16,6 +16,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getConnection } from "../db/connection.ts";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import { handleReplayTrade } from "./replay.ts";
+import { exitTriggerSchema } from "./shared/exit-trigger-schema.ts";
 import {
   analyzeBatch,
   type TradeInput,
@@ -23,7 +24,6 @@ import {
   type BatchExitResult,
 } from "../utils/batch-exit-analysis.ts";
 import { getProfile } from "../db/profile-schemas.ts";
-import type { ExitTriggerConfig, LegGroupConfig } from "../utils/exit-triggers.ts";
 import type { MarketStores } from "../market/stores/index.ts";
 import { addMoney, fromMoney, toMoneyField, type Money } from "../utils/money.ts";
 
@@ -56,63 +56,6 @@ async function mapWithLimit<T, R>(
 }
 
 // ---------------------------------------------------------------------------
-// Shared trigger type enum (mirrors exit-analysis.ts)
-// ---------------------------------------------------------------------------
-
-const triggerTypeEnum = z.enum([
-  "profitTarget",
-  "stopLoss",
-  "trailingStop",
-  "profitAction",
-  "dteExit",
-  "ditExit",
-  "clockTimeExit",
-  "underlyingPriceMove",
-  "positionDelta",
-  "perLegDelta",
-  "vixMove",
-  "vix9dMove",
-  "vix9dVixRatio",
-  "slRatioThreshold",
-  "slRatioMove",
-]);
-
-const triggerConfigSchema = z.object({
-  type: triggerTypeEnum,
-  threshold: z.number(),
-  unit: z.enum(["percent", "dollar"]).default("dollar").optional(),
-  expiry: z.string().optional(),
-  openDate: z.string().optional(),
-  clockTime: z.string().optional(),
-  trailAmount: z.number().optional(),
-  steps: z
-    .array(
-      z.object({
-        armAt: z.number(),
-        stopAt: z.number(),
-        closeAllocationPct: z
-          .number()
-          .min(0)
-          .max(1)
-          .optional()
-          .describe("Fraction of REMAINING position to close at this milestone (0-1)"),
-      }),
-    )
-    .optional(),
-  spreadWidth: z.number().optional(),
-  contracts: z.number().optional(),
-  legIndex: z
-    .number()
-    .optional()
-    .describe("0-based leg index for perLegDelta — targets specific leg"),
-  exitAbove: z.number().optional().describe("Fire when value exceeds this (directional, no abs)"),
-  exitBelow: z
-    .number()
-    .optional()
-    .describe("Fire when value drops below this (directional, no abs)"),
-});
-
-// ---------------------------------------------------------------------------
 // Zod Schema
 // ---------------------------------------------------------------------------
 
@@ -133,19 +76,16 @@ export const batchExitAnalysisSchema = z.object({
     .describe("Filter trades by date range"),
 
   candidate_policy: z
-    .array(triggerConfigSchema)
+    .array(exitTriggerSchema)
     .describe("Candidate exit policy triggers to evaluate -- same schema as analyze_exit_triggers"),
 
   leg_groups: z
-    .array(
-      z.object({
-        label: z.string(),
-        leg_indices: z.array(z.number()),
-        triggers: z.array(triggerConfigSchema),
-      }),
-    )
+    .unknown()
     .optional()
-    .describe("Per-leg-group exit triggers for multi-structure strategies"),
+    .describe(
+      "Not supported here: a call that sets it is refused. Use analyze_exit_triggers on one " +
+        "trade at a time for leg-group triggers.",
+    ),
 
   baseline_mode: z
     .enum(["actual", "holdToEnd"])
@@ -198,6 +138,13 @@ export async function handleBatchExitAnalysis(
     multiplier,
     format,
   } = params;
+
+  if (leg_groups !== undefined) {
+    throw new Error(
+      "leg_groups is not supported by batch_exit_analysis, which evaluates candidate_policy on " +
+        "the whole position only. Use analyze_exit_triggers with leg_groups on one trade at a time.",
+    );
+  }
 
   // 1. Query trades from DuckDB with deterministic ROW_NUMBER ordering
   const conn = injectedConn ?? (await getConnection(baseDir));
@@ -355,12 +302,7 @@ export async function handleBatchExitAnalysis(
 
   // 3. Build BatchExitConfig
   const config: BatchExitConfig = {
-    candidatePolicy: candidate_policy as ExitTriggerConfig[],
-    legGroups: leg_groups?.map((g) => ({
-      label: g.label,
-      legIndices: g.leg_indices,
-      triggers: g.triggers as ExitTriggerConfig[],
-    })) as LegGroupConfig[] | undefined,
+    candidatePolicy: candidate_policy,
     baselineMode: baseline_mode,
     format,
   };
@@ -410,10 +352,12 @@ export function registerBatchExitAnalysisTools(
     {
       description:
         "Screen a candidate exit policy on a sample of up to 200 trades in a block using cached quotes. " +
-        "Replays each sampled trade, evaluates exit triggers against the minute-level P&L path, " +
+        "Replays each sampled trade, evaluates exit triggers on the whole position against the " +
+        "minute-level P&L path, " +
         "and returns aggregate statistics (win rate, profit factor, drawdown, and a legacy " +
         "nonannualized trade-P&L signal-to-noise value in sharpeRatio). That legacy field is not " +
         "comparable to the daily-return Sharpe from get_statistics. Includes per-trigger attribution. " +
+        "Leg-group triggers (leg_groups) are refused; use analyze_exit_triggers for those. " +
         "Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); " +
         "trades with missing data are skipped. Use the data-pipeline tools to backfill cache, " +
         "and strategy profiles to iterate on exit rules. Confirm a surviving exit policy in a native Option Omega backtest.",
