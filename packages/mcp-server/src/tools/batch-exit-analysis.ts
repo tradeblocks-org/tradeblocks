@@ -69,8 +69,14 @@ export const batchExitAnalysisSchema = z.object({
 
   date_range: z
     .object({
-      from: z.string().optional().describe("Start date YYYY-MM-DD"),
-      to: z.string().optional().describe("End date YYYY-MM-DD"),
+      from: z.iso
+        .date("expected a calendar date YYYY-MM-DD")
+        .optional()
+        .describe("Start date YYYY-MM-DD"),
+      to: z.iso
+        .date("expected a calendar date YYYY-MM-DD")
+        .optional()
+        .describe("End date YYYY-MM-DD"),
     })
     .optional()
     .describe("Filter trades by date range"),
@@ -148,46 +154,40 @@ export async function handleBatchExitAnalysis(
 
   // 1. Query trades from DuckDB with deterministic ROW_NUMBER ordering
   const conn = injectedConn ?? (await getConnection(baseDir));
-  const escapedBlockId = block_id.replace(/'/g, "''");
 
-  // Build WHERE clauses
-  const whereClauses: string[] = [`block_id = '${escapedBlockId}'`];
+  // Filter values are query parameters.
+  const queryParams: Array<string | number> = [];
+  const bind = (value: string | number): string => `$${queryParams.push(value)}`;
+  const blockIdParam = bind(block_id);
 
-  if (strategy) {
-    const escapedStrategy = strategy.replace(/'/g, "''");
-    whereClauses.push(`strategy ILIKE '%${escapedStrategy}%'`);
-  }
+  const filterClauses: string[] = [];
+  if (strategy) filterClauses.push(`strategy ILIKE ${bind(`%${strategy}%`)}`);
   if (date_range?.from) {
-    whereClauses.push(`date_opened >= '${date_range.from}'`);
+    filterClauses.push(`date_opened >= CAST(${bind(date_range.from)} AS DATE)`);
   }
   if (date_range?.to) {
-    whereClauses.push(`date_opened <= '${date_range.to}'`);
+    filterClauses.push(`date_opened <= CAST(${bind(date_range.to)} AS DATE)`);
   }
-  if (min_pl !== undefined) {
-    whereClauses.push(`pl >= ${min_pl}`);
-  }
-  if (max_pl !== undefined) {
-    whereClauses.push(`pl <= ${max_pl}`);
-  }
+  if (min_pl !== undefined) filterClauses.push(`pl >= ${bind(min_pl)}`);
+  if (max_pl !== undefined) filterClauses.push(`pl <= ${bind(max_pl)}`);
 
   // ROW_NUMBER must be computed over the FULL block (no strategy/date filters)
   // because handleReplayTrade resolves trade_index as OFFSET against the full block.
   // Filters are applied AFTER numbering to preserve the global index.
-  const filterClauses = whereClauses.slice(1); // drop block_id clause (already in CTE)
   const query = `
     WITH numbered AS (
       SELECT *, ROW_NUMBER() OVER (ORDER BY date_opened, rowid) - 1 AS trade_idx
       FROM trades.trade_data
-      WHERE block_id = '${escapedBlockId}'
+      WHERE block_id = ${blockIdParam}
     )
     SELECT trade_idx, pl, date_opened
     FROM numbered
     ${filterClauses.length > 0 ? "WHERE " + filterClauses.join(" AND ") : ""}
     ORDER BY date_opened DESC
-    LIMIT ${limit}
+    LIMIT ${bind(limit)}
   `;
 
-  const queryResult = await conn.runAndReadAll(query);
+  const queryResult = await conn.runAndReadAll(query, queryParams);
   const rows = queryResult.getRows();
 
   if (rows.length === 0) {
