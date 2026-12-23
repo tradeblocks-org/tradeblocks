@@ -26,11 +26,20 @@ import {
   chooseLegQuotes,
   ooLegOccTicker,
   spxPmSeries,
+  quoteMinuteTiming,
+  NO_BID_MAX_PRIOR_MID,
+  type QuoteMinuteTiming,
   type ReplayLeg,
   type ReplayResult,
   type GreeksConfig,
 } from "../utils/trade-replay.ts";
 import type { BarRow } from "../utils/market-provider.ts";
+import { getSofrRateByKey } from "@tradeblocks/lib";
+
+/** Risk-free rate (decimal) for option repricing on `date` (YYYY-MM-DD): bundled SOFR. */
+export function replayRiskFreeRate(date: string): number {
+  return getSofrRateByKey(date) / 100;
+}
 
 // ---------------------------------------------------------------------------
 // Zod schema
@@ -381,10 +390,13 @@ export async function handleReplayTrade(
   // A leg without usable quotes empties the whole path (computeStrategyPnlPath
   // needs a mark for every leg), which used to come back as a zero MFE/MAE/P&L
   // that looked like a result. The replay refuses and names the legs instead.
-  // Quote sanity (isUsableQuote): opening-rotation rows (before 09:32 ET) and
-  // rows with a non-positive bid or ask are dropped; computeStrategyPnlPath
-  // forward-fills the previous mark across the gap.
+  // Quote sanity (usableLegQuotes): opening-rotation rows (before 09:32 ET) and
+  // rows with a non-positive bid or ask are dropped, except a no-bid row on a
+  // near-worthless leg; computeStrategyPnlPath forward-fills the previous mark
+  // across the gap.
   const unavailable: string[] = [];
+  const notes: string[] = [];
+  const timingsByDate = new Map<string, Set<QuoteMinuteTiming>>();
   const barsByLeg: BarRow[][] = [];
   replayLegs = replayLegs.map((leg, i) => {
     const choice = chooseLegQuotes(leg.occTicker, quotesByOcc);
@@ -392,6 +404,25 @@ export async function handleReplayTrade(
       unavailable.push(`leg ${i + 1} ${choice.unavailable}`);
       barsByLeg.push([]);
       return leg;
+    }
+    if (choice.rejectedNoBidRows) {
+      notes.push(
+        `Leg ${i + 1} ${choice.occTicker}: ${choice.rejectedNoBidRows} no-bid quote(s) not used ` +
+          `because the leg's last two-sided price was above ${NO_BID_MAX_PRIOR_MID}; that ` +
+          "price is carried forward and may be stale.",
+      );
+    }
+    const quotesByDate = new Map<string, QuoteRow[]>();
+    for (const q of quotesByOcc.get(choice.occTicker) ?? []) {
+      const date = q.timestamp.slice(0, 10);
+      const rows = quotesByDate.get(date);
+      if (rows) rows.push(q);
+      else quotesByDate.set(date, [q]);
+    }
+    for (const [date, rows] of quotesByDate) {
+      const timings = timingsByDate.get(date) ?? new Set<QuoteMinuteTiming>();
+      timings.add(quoteMinuteTiming(rows));
+      timingsByDate.set(date, timings);
     }
     barsByLeg.push(
       choice.quotes.map((q) => {
@@ -450,9 +481,11 @@ export async function handleReplayTrade(
     open_date!,
     close_date!,
   );
+  let underlyingFromDaily = false;
   if (underlyingBars.length === 0) {
     try {
       underlyingBars = await stores.spot.readDailyBars(underlyingTicker, open_date!, close_date!);
+      underlyingFromDaily = true;
     } catch {
       // No fallback available — greeks will be omitted
     }
@@ -480,9 +513,40 @@ export async function handleReplayTrade(
 
   // Build underlying price map for greeks config
   const underlyingPrices = new Map<string, number>();
+  // Quotes taken at the start of the minute match the minute bar's open, not its
+  // (high + low) / 2 (about 30 s later). In fast markets the later spot puts an
+  // in-the-money leg's mid below intrinsic, its IV cannot be solved and the
+  // decomposition books the leg's whole move as residual. The open is about 60 s
+  // too early for end-of-minute quotes, so it is used only on dates where every
+  // leg's quotes are known to be start-of-minute. Other dates, and daily bars,
+  // keep the bar's mark.
+  const spotBases = new Set<"minute_open" | "bar_mark">();
+  const unknownTimingDates = new Set<string>();
   for (const b of underlyingBars) {
     const ts = `${b.date} ${b.time ?? ""}`.trim();
-    underlyingPrices.set(ts, markPrice(b));
+    const timings = timingsByDate.get(b.date);
+    const useOpen =
+      !underlyingFromDaily && b.time != null && timings?.size === 1 && timings.has("start");
+    underlyingPrices.set(ts, useOpen ? b.open : markPrice(b));
+    if (timings) {
+      spotBases.add(useOpen ? "minute_open" : "bar_mark");
+      if (!useOpen && timings.has("unknown")) unknownTimingDates.add(b.date);
+    }
+  }
+  const spotBasis: ReplayResult["spotBasis"] =
+    underlyingFromDaily || spotBases.size === 0
+      ? underlyingFromDaily
+        ? "daily_bar"
+        : "bar_mark"
+      : spotBases.size === 2
+        ? "mixed"
+        : [...spotBases][0];
+  if (!underlyingFromDaily && unknownTimingDates.size > 0) {
+    notes.push(
+      `Greeks on ${unknownTimingDates.size} date(s) use the underlying minute bar's mark, not its ` +
+        "open: the stored quotes do not say whether they were taken at the start or the end of " +
+        "the minute, so spot and quote can be up to about 30 seconds apart.",
+    );
   }
 
   // Build sorted timestamps for tolerant nearest-timestamp lookup: when a
@@ -533,7 +597,7 @@ export async function handleReplayTrade(
         const expiryDate = `20${yymmdd.slice(0, 2)}-${yymmdd.slice(2, 4)}-${yymmdd.slice(4, 6)}`;
         return { strike, type, expiryDate };
       }),
-      riskFreeRate: 0.045,
+      riskFreeRate: replayRiskFreeRate(open_date!),
       dividendYield,
       ivpByDate,
     };
@@ -632,6 +696,18 @@ export async function handleReplayTrade(
     pnlPath = fullPath;
   }
 
+  // Counted on the whole analyzed path, not on the points the format keeps.
+  let adjustedLegPoints = 0;
+  for (const point of fullPath) {
+    for (const g of point.legGreeks ?? []) if (g.adjusted) adjustedLegPoints++;
+  }
+  if (adjustedLegPoints > 0) {
+    notes.push(
+      `${adjustedLegPoints} leg-minute(s) were quoted slightly below the option's lower bound; ` +
+        "their IV was solved at the bound, so those greeks (legGreeks[].adjusted) are estimates.",
+    );
+  }
+
   return {
     pnlPath,
     mfe,
@@ -642,6 +718,9 @@ export async function handleReplayTrade(
     totalBars: fullPath.length,
     legs: replayLegs,
     greeksWarning,
+    ...(greeksConfig ? { riskFreeRate: greeksConfig.riskFreeRate, spotBasis } : {}),
+    ...(adjustedLegPoints > 0 ? { adjustedLegPoints } : {}),
+    ...(notes.length > 0 ? { notes } : {}),
   };
 }
 

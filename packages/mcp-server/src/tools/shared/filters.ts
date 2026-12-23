@@ -92,6 +92,17 @@ export function filterByRealizationDateRange(
 }
 
 /**
+ * Trades whose P/L was realized before `startDate`: what
+ * filterByRealizationDateRange drops at the start of a window. Empty without a
+ * start or for a malformed one, which that filter ignores too.
+ */
+export function filterRealizedBefore(trades: Trade[], startDate?: string): Trade[] {
+  const start = validateDateParam(startDate);
+  if (!start) return [];
+  return trades.filter((trade) => toCalendarDateStr(trade.dateClosed ?? trade.dateOpened) < start);
+}
+
+/**
  * Filter daily log entries by date range using string comparison on calendar dates.
  * Mirrors filterByDateRange but uses entry.date (Date object) instead of t.dateOpened.
  * Malformed date inputs (not YYYY-MM-DD) are silently ignored.

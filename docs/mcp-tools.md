@@ -33,18 +33,79 @@ such as `calculatedAt`, sync times, and market-feed timestamps, remain ISO times
 | Tool                         | Description                                                     |
 | ---------------------------- | --------------------------------------------------------------- |
 | `get_performance_charts`     | Chart data: equity curve, drawdown, monthly returns (16+ types) |
-| `get_period_returns`         | Returns aggregated by period (daily, weekly, monthly)           |
+| `get_period_returns`         | Returns aggregated by period (daily, weekly, monthly, yearly)   |
 | `compare_backtest_to_actual` | Backtest vs live trade comparison with slippage analysis        |
+
+### Capital basis and top-day dependence (opt-in)
+
+`get_statistics` and `get_period_returns` accept an optional
+`capitalBasis`: `{ mode: "fixed", amount }` divides every return and drawdown by
+the same amount; `{ mode: "compounding", amount? }` divides a return by the amount
+plus all earlier P&L and a drawdown by the equity peak it falls from (default
+amount: the block's resolved starting capital, reported as `amountSource`).
+`amount` is the capital at the start of the block, not of a date filter: net P&L
+realized before a `year`, `dateRange` or `startDate` window is part of the
+compounding base and reported as `plBeforeWindow`. The exception is
+`get_statistics` without an `amount`, `strategy` or `tickerFilter`: a starting
+capital observed at the start of the window already contains that P&L.
+Percentages are null when the base is not positive. The basis changes only percentages; dollar figures and trade
+sizes stay as logged (combine with `normalizeTo1Lot` on `get_period_returns` for
+fixed size).
+
+- `get_statistics` + `capitalBasis` adds `capitalBasis { mode, amount,
+amountSource, netPl, totalReturnPct, maxDrawdownDollars, maxDrawdownPct }`,
+  computed on cumulative daily net P&L by close date. With `compounding`,
+  `maxDrawdownPct` is the largest percentage fall, which can be a different fall
+  than `maxDrawdownDollars`.
+- `get_statistics` + `topDays` (e.g. `[1, 5, 10]`) adds `plWithoutBestDays[{ n,
+pl, removedPl, shareOfTotal, days }]`, `positiveYearShare`, `yearlyNetPl` and
+  `topDaysMethodology`. Days are realization (close) dates as in
+  `get_period_returns`; best days are the highest positive daily net P&L, ties to
+  the earlier date; `shareOfTotal` is null when total net P&L is not positive.
+- `get_period_returns` accepts `period: "yearly"`; with `capitalBasis` each
+  period and the totals carry `returnPct`, and the response echoes
+  `capitalBasis`.
+
+With these inputs omitted, both tools respond exactly as before.
 
 ## Trade Replay
 
-| Tool           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `replay_trade` | Replay trades with minute-level P&L path, MFE/MAE, and per-leg greeks. Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); backfill missing data explicitly with the data-pipeline tools. Quote sanity: opening-rotation quotes (before 09:32 ET) and quotes with a zero or missing bid or ask are dropped and the previous mark is carried forward; the path starts at the trade's entry time (`time_opened`, or `open_time` in hypothetical mode) and, with `close_at: "trade"` (default), ends at the close time (`time_closed`, or `close_time` in hypothetical mode). Three output formats: `full`, `sampled` (default), `summary`. |
+| Tool           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `replay_trade` | Replay trades with minute-level P&L path, MFE/MAE, and per-leg greeks. Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); backfill missing data explicitly with the data-pipeline tools. Quote sanity: opening-rotation quotes (before 09:32 ET) and quotes with a zero or missing bid or ask are dropped and the previous mark is carried forward, except no-bid quotes on a near-worthless leg (see below); the path starts at the trade's entry time (`time_opened`, or `open_time` in hypothetical mode) and, with `close_at: "trade"` (default), ends at the close time (`time_closed`, or `close_time` in hypothetical mode). Three output formats: `full`, `sampled` (default), `summary`. |
 
 For `replay_trade`'s computed model and units, see the
 [computed option-Greeks method](market-data.md#computed-option-greeks-method).
 Replay calculations are not themselves a stored quote's revision/provenance.
+
+How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks`,
+`get_greeks_attribution`, `batch_exit_analysis`) read marks and greeks:
+
+- **No-bid quotes.** Bid 0 with an ask of at most $0.10 is the normal market of a
+  near-worthless leg and is marked at half the ask, provided the leg's last
+  two-sided quote had a mid of at most $0.25 or there was none yet. After a higher
+  price the row is not used, the last price is carried forward, and `notes` says
+  how many rows this affected.
+- **Underlying price.** Quotes taken at the start of the minute are paired with the
+  underlying minute bar's open. That is used only on dates where the stored
+  provenance of every leg names ThetaData (`greeks_source` `thetadata`, or its
+  quote-mid greeks). Massive quotes are the last of the minute and keep the bar's
+  mark, `(high + low) / 2` without bid/ask. `source: "nbbo"` is written for both
+  providers, so quotes without other provenance, including ThetaData bulk downloads
+  and archive imports, also keep the bar's mark, with an entry in `notes`.
+  `spotBasis` reports which price was used.
+- **Rate.** Greeks use the bundled SOFR rate of the trade's open date
+  (`riskFreeRate`).
+- **Mids below the lower bound.** An in-the-money leg quoted below its European
+  lower bound by at most 0.05% of the underlying price (at least $0.05) gets its IV
+  solved at the bound. The leg is flagged `adjusted: "lower_bound"` and counted in
+  `adjustedLegPoints` and `notes`. A mid further below gets no greeks.
+- **Expiry.** At 16:00 on its expiry date a leg has its intrinsic delta. After that
+  date it counts as 0 in the delta triggers.
+- **Missing deltas.** A point where a live leg has no delta is skipped by
+  `positionDelta` and `perLegDelta` and counted in `skippedPoints`, also in
+  `batch_exit_analysis`. "No trigger" with skipped points does not mean the
+  threshold was never crossed.
 
 The separate offline `@tradeblocks/lib` calculation `replayBook` now accepts an
 optional per-member `sizingSchedule` (see
@@ -615,6 +676,156 @@ dataset fields. Time-of-day uses valid trade times independently of market cover
 | `marginal_contribution`       | Marginal contribution of a strategy to portfolio risk/return                                                                                                                                                                        |
 | `what_if_scaling`             | Trade-derived sizing counterfactuals, not the shared-funds result of a native Option Omega Portfolio backtest. Confirm a surviving fixed allocation with that native backtest.                                                      |
 | `paired_bootstrap_comparison` | Paired bootstrap intervals for two strategy runs                                                                                                                                                                                    |
+| `get_rule_calendar`           | Check entries against a stated entry rule: missing rule days, stated vs. actual DTE per year, entries outside the entry window                                                                                                      |
+
+### Rule calendar
+
+`get_rule_calendar` checks one strategy's entries against the calendar a stated
+entry rule implies. Input: `rule.entryWeekdays` (1 = Monday ... 5 = Friday, or
+`"daily"`), `rule.dte` (front-leg days to expiry), `rule.selection` and an
+optional `rule.entryWindow` (`from`/`to`, `HH:mm`, inclusive, in the trade log's
+time zone), plus an optional `dateRange` of rule days (default: first through
+last entry date) and an optional `recordEnd` (see below).
+
+The trade log records what was traded, not which expiries were listed. The tool
+therefore checks the observed DTE only and never whether an entry selected the
+first eligible listed expiry.
+
+- Rule days are NYSE sessions (XNYS calendar v2, 2013-2030) on the rule's
+  weekdays. A holiday is never a rule day, so a skipped holiday Monday is not a
+  missing entry. `missingRuleDays` lists rule days without an entry;
+  `offRuleEntryDays` lists entry dates that are not rule days.
+- DTE is counted in calendar days from the open date to the front (earliest)
+  leg expiry in the Option Omega legs column. An expiry without a year takes the
+  open date's year, or the next year when it would fall before the open date.
+  Entries whose legs are not in Option Omega format, or name a month/day that is
+  not a real calendar date in that year (`Feb 30`, `Apr 31`, `Feb 29` outside a
+  leap year), are `unresolved` and never get a DTE;
+  `dte.unresolved.impossibleExpiry` lists the impossible dates.
+- `selection: "exact"` expects every entry at exactly `dte`; any other observed
+  DTE counts as a `ruleViolation`.
+- `selection: "firstAtLeast"` states a rule that takes the first listed expiry
+  at least `dte` days out. What the tool checks is that the observed DTE meets
+  the minimum: only entries below `dte` count as `ruleViolations`. An entry
+  above `dte` meets the minimum, but the tool cannot tell whether it was the
+  first eligible listed expiry or a later one, so 100 % above-target entries
+  with zero violations is not evidence of first-listed compliance.
+  `dte.firstListedCompliance` is always
+  `{ "status": "not_checked", "reason": ... }`.
+- `dte.perYear` gives, per year, entries at, above and below the target,
+  `mismatchShare` (share of resolved entries whose observed DTE differs from
+  `dte`) and a DTE histogram; `maxYearMismatchShare` is the worst year.
+- Entry window: `checked` entries have a valid time (`H:mm` or `HH:mm`, optional
+  `:ss`) and are counted inside or in `outside`. A window whose `from` is after
+  its `to` is refused. A missing `Time Opened` is
+  `unknownTime` (the loader's `00:00:00` placeholder is not an entry time); a
+  malformed time (`09:35junk`, `25:00`) is `invalidTime`. Neither is counted
+  inside or outside the window.
+- End of the record: a backtest reports no close after its last day (Option
+  Omega's `rangeEnd`; a position still open then is left out of the log or
+  closed that day). Pass that day as `recordEnd`. A rule day without an entry
+  whose earliest expiry under the rule (open date + `dte` calendar days) falls
+  after `recordEnd` is listed in `unobservableRuleDays` (`recordEnd`, `count`,
+  `sample`) and left out of `missingRuleDays` and its share. A rule day whose
+  expiry is on or before `recordEnd` still counts as missing; 0 DTE is never
+  affected. Without `recordEnd` the report has no
+  `unobservableRuleDays`.
+
+### Paired comparison: days without a position
+
+`paired_bootstrap_comparison` compares two arms day by day. By default
+(`unobservedDays: "exclude"`) a day counts only when both arms hold a position,
+and the grid is the union of the compared strategies' trade open and close
+dates (`grid: "trades"`). For a filtered strategy against its unfiltered
+version this drops exactly the days the filter skips, so the comparison cannot
+show what the filter gained or lost.
+
+- `unobservedDays: "zero"` counts a grid day without a position as a flat day
+  with 0 P&L, but only while the strategy was demonstrably running (see
+  coverage below).
+- `grid: "xnys"` uses every NYSE session from the compared strategies' first to
+  their last trade date (calendar 2013-2030), plus any trade date that is not a
+  session, so holding periods and flat days are counted in sessions. Trades
+  outside 2013-2030 are refused for this grid.
+
+`"zero"` can only count days that are on the grid. With `grid: "trades"` those are
+the dates on which a compared strategy opened or closed a trade, so without
+`strategyB` it gives the same result as `"exclude"`, even with `coverage`. Use
+`grid: "xnys"` to count every session without a position. The response repeats this
+limit in `dayGridMethodology`.
+
+With the default settings (both options omitted, or passed as `"exclude"` and
+`"trades"`) the response has none of the fields below. A non-default setting of either option
+adds `unobservedDays`, `grid` and `dayGridMethodology` to the response. With
+`grid: "xnys"`, `attributionMethodology` describes the XNYS session calendar
+instead of the trade-date grid.
+
+#### Coverage: when a day without a position is a 0 P&L day
+
+A day without a position is a real 0 P&L day only if the strategy was running
+that day. Outside that window a 0 would be invented and bias the comparison.
+
+- `coverage: { A: { from, through }, B: { from, through } }` (calendar dates,
+  inclusive, `YYYY-MM-DD`) states the dates each strategy was running, for
+  example the range of the backtest that produced it. `A` belongs to
+  `strategyA`, `B` to `strategyB`. Coverage is only accepted with
+  `unobservedDays: "zero"`; with `strategyB` give both `A` and `B`, without it
+  only `A`. Invalid dates and `from` after `through` are refused.
+- Each coverage is clipped to `dateRange` when one is given.
+- An arm is observed only on grid days inside its own coverage: a day there
+  without a position is 0 P&L. Only grid days inside both coverages are
+  compared; a day inside one coverage only is dropped, never filled with 0 for
+  the other arm.
+- A trade whose open or close date lies outside its strategy's coverage is
+  refused, naming the strategy, the trade dates and the coverage.
+- The same check runs against the coverage clipped to `dateRange`, the window
+  the P&L is attributed on. `dateRange` keeps trades by open date, so a trade
+  that opens before `dateRange.end` and closes after it would lose its P&L on
+  the days after `end`. Such a trade is refused instead, naming the strategy,
+  the trade dates and the `dateRange` bound; widen `dateRange` or omit it.
+- The mirror case is refused too: a trade that `dateRange` removes because it
+  opened before `dateRange.start` (or after `dateRange.end`) but that is still
+  held on a day inside the clipped coverage would turn its held days into 0 P&L
+  days. The refusal names the strategy, the trade dates, the `dateRange` bound
+  and the first held day inside the window; widen `dateRange` or omit it.
+- With `grid: "xnys"` the sessions span the coverage windows as well as the
+  trades; `grid: "trades"` keeps the compared strategies' trade dates.
+- A strategy that is in the block but has no trades in the selected range can
+  be compared as an all-flat arm (0 on every grid day inside its coverage). The
+  result then equals the negated single-arm test of the other strategy.
+  Without coverage such a strategy is refused with "Strategy "…" has no trades
+  in the selected date range.", which differs from the refusal for a strategy
+  that is not in the block at all ("Strategy "…" is not in this block.").
+  Two strategies without trades in the range are refused even with coverage.
+
+Without `coverage`, `"zero"` falls back to the common held window of both
+strategies: from the later of the two first opens to the earlier of the two last
+closes. Grid days outside it are not observed for either arm, so neither arm
+gets 0 P&L days before it started or after it stopped trading. The cost is that
+genuine flat days at the edges (a filter that let its first trade through late)
+drop out; pass `coverage` to keep them. When the two strategies' traded windows
+do not overlap (one stopped trading before the other started), there is no
+common held window and the comparison is refused with "the two strategies'
+traded windows do not overlap"; pass `coverage`. In single-arm mode the window
+is the arm's own first open to last close. The held windows come from the kept
+trades' own open and close dates, so `dateRange` does not cut a kept trade here.
+A trade that `dateRange` removed (opened before its start or after its end) but
+that is still held inside the common held window is refused the same way as
+with coverage; widen `dateRange` or omit it.
+
+Under `"zero"` the response adds:
+
+- `coverage`: the windows actually used (`{ A, B }`, or `{ A }` in single-arm
+  mode).
+- `coverageSource`: `"caller"` or `"heldWindow"`.
+- `flatWindowTrimmed` (only for `"heldWindow"`):
+  `{ trimmed, from, through, droppedDays }`, where `droppedDays` counts the grid
+  days of the joint span of both arms that the trim removed.
+
+`dayGridMethodology` states which coverage was used. Power checks
+(`effectiveN`, `effectiveNFloorBlocks`, `underpowered`) count the compared grid
+days after the coverage rule. Responses with `unobservedDays: "exclude"` have
+none of these fields.
 
 ### Monte Carlo input series and marked-account risk
 
