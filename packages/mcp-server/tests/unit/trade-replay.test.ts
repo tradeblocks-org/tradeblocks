@@ -6,6 +6,7 @@ import {
   resolveOODateRange,
   markPrice,
   isUsableQuote,
+  NO_BID_MAX_ASK,
   SESSION_OPEN_CUTOFF,
   isPossibleSpxAmMonthlyExpiry,
   spxPmSeries,
@@ -124,7 +125,7 @@ describe("chooseLegQuotes", () => {
     expect(result).toEqual({
       unavailable:
         "SPX250124P05900000: 1 quote rows, none usable (bid and ask must both be positive, " +
-        "at or after 09:32 ET); SPXW250124P05900000, the PM-settled contract listed for that " +
+        "or bid 0 with ask at most 0.1, at or after 09:32 ET); SPXW250124P05900000, the PM-settled contract listed for that " +
         "expiration: no quote rows in the local cache",
     });
   });
@@ -228,7 +229,17 @@ describe("isUsableQuote", () => {
     expect(isUsableQuote(q("2025-04-07 11:16", 1.5, undefined))).toBe(false);
   });
 
-  test("keeps a quote only when both bid and ask are positive", () => {
+  test("keeps a no-bid quote on a near-worthless contract (bid 0, ask <= NO_BID_MAX_ASK)", () => {
+    expect(NO_BID_MAX_ASK).toBe(0.1);
+    expect(isUsableQuote(q("2025-11-24 14:31", 0, 0.05))).toBe(true);
+    expect(isUsableQuote(q("2025-11-24 14:31", 0, 0.1))).toBe(true);
+    expect(isUsableQuote(q("2025-11-24 14:31", 0, 0.15))).toBe(false);
+    expect(isUsableQuote(q("2025-11-24 09:31", 0, 0.05))).toBe(false);
+    expect(isUsableQuote(q("2025-11-24 14:31", 0.05, 0))).toBe(false);
+    expect(isUsableQuote(q("2025-11-24 14:31", null, 0.05))).toBe(false);
+  });
+
+  test("keeps a quote when both bid and ask are positive", () => {
     expect(isUsableQuote(q("2025-04-07 11:16", 139.6, 146.75))).toBe(true);
     expect(isUsableQuote(q("2025-04-07 11:16", 0.05, 0.1))).toBe(true);
   });
