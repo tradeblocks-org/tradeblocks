@@ -22,8 +22,10 @@ export const capitalBasisSchema = z
     }),
   ])
   .describe(
-    "Optional capital basis for percent figures. 'fixed': P&L / amount. 'compounding': P&L / " +
-      "(amount + all earlier P&L). Dollar figures do not change; trade sizes stay as logged.",
+    "Optional capital basis for percent figures. 'fixed': P&L and drawdown / amount. " +
+      "'compounding': P&L / (amount + all earlier P&L, including P&L before a date filter), " +
+      "drawdown / the equity peak it falls from. Dollar figures do not change; trade sizes " +
+      "stay as logged.",
   );
 
 export type CapitalBasisInput = z.infer<typeof capitalBasisSchema>;

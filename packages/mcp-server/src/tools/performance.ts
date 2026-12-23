@@ -13,7 +13,11 @@ import {
 } from "../utils/block-loader.ts";
 import { resolveStartingCapital } from "../utils/starting-capital.ts";
 import { createToolOutput, formatPercent, formatCurrency } from "../utils/output-formatter.ts";
-import { filterByRealizationDateRange, filterDailyLogsByDateRange } from "./shared/filters.ts";
+import {
+  filterByRealizationDateRange,
+  filterDailyLogsByDateRange,
+  filterRealizedBefore,
+} from "./shared/filters.ts";
 import { capitalBasisSchema, resolveCapitalBasis } from "./shared/capital-basis.ts";
 import { notionalMultiplierInputSchema } from "./reports/slippage-helpers.ts";
 import type { Trade, ReportingTrade } from "@tradeblocks/lib";
@@ -991,9 +995,13 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
         // Apply date range filter (takes precedence over year)
         const realizedDate = (trade: Trade): Date => new Date(trade.dateClosed ?? trade.dateOpened);
 
+        // Trades the window drops at its start; their P&L is part of a compounding base.
+        let tradesBeforeWindow: Trade[] = [];
         if (dateRange) {
+          tradesBeforeWindow = filterRealizedBefore(trades, dateRange.from);
           trades = filterByRealizationDateRange(trades, dateRange.from, dateRange.to);
         } else if (year !== undefined) {
+          tradesBeforeWindow = trades.filter((trade) => realizedDate(trade).getFullYear() < year);
           trades = trades.filter((trade) => realizedDate(trade).getFullYear() === year);
         }
 
@@ -1029,11 +1037,23 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
             // A strategy filter makes the portfolio-wide daily log the wrong source.
             resolveStartingCapital(block.trades, strategy ? undefined : block.dailyLogs),
           );
-          const pct = periodReturnPct(periods, basis);
+          const plBeforeWindow =
+            basis.mode === "compounding" && tradesBeforeWindow.length > 0
+              ? buildRealizedPeriodReturnsByCloseDate(
+                  normalizeTo1Lot ? normalizeToOneLot(tradesBeforeWindow) : tradesBeforeWindow,
+                  period,
+                ).totals.netPl
+              : 0;
+          const pct = periodReturnPct(periods, basis, plBeforeWindow);
           basisData = {
-            capitalBasis: { mode: basis.mode, amount: basis.amount, amountSource },
+            capitalBasis: {
+              mode: basis.mode,
+              amount: basis.amount,
+              amountSource,
+              ...(plBeforeWindow !== 0 ? { plBeforeWindow } : {}),
+            },
             periods: periods.map((p, i) => ({ ...p, returnPct: pct[i] })),
-            totals: { ...totals, returnPct: (totals.netPl / basis.amount) * 100 },
+            totals: { ...totals, returnPct: periodReturnPct([totals], basis, plBeforeWindow)[0] },
           };
         }
 
@@ -1070,7 +1090,7 @@ export function registerPerformanceTools(server: McpServer, baseDir: string): vo
             ...(capitalBasis
               ? {
                   returnPct:
-                    "net P/L / amount (fixed) or / (amount + earlier periods' net P/L) (compounding); totals: net P/L / amount",
+                    "net P/L / amount (fixed) or / (amount + all earlier net P/L, including P/L before a year or dateRange filter) (compounding); totals: net P/L / the same base at the start of the window",
                 }
               : {}),
           },

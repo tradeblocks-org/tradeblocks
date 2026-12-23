@@ -169,6 +169,67 @@ describe("get_statistics opt-in figures", () => {
   });
 });
 
+describe("compounding inside a date window", () => {
+  const compounding = { mode: "compounding", amount: 10_000 };
+
+  it.each([false, true])(
+    "get_period_returns gives a filtered year the same return as the unfiltered report (1-lot: %s)",
+    async (normalizeTo1Lot) => {
+      await withBlock(async (call) => {
+        const args = {
+          blockId: "topdays",
+          period: "yearly",
+          capitalBasis: compounding,
+          normalizeTo1Lot,
+        };
+        type Report = {
+          periods: Array<{ period: string; netPl: number; returnPct: number }>;
+          totals: { returnPct: number };
+          capitalBasis: { plBeforeWindow?: number };
+        };
+        const get = async (extra: Record<string, unknown>): Promise<Report> =>
+          (await call("get_period_returns", { ...args, ...extra }))
+            .structuredContent as unknown as Report;
+        const all = await get({});
+        expect(all.capitalBasis).not.toHaveProperty("plBeforeWindow");
+        const expected = all.periods[1];
+
+        for (const window of [
+          { year: 2022 },
+          { dateRange: { from: "2022-01-01", to: "2022-12-31" } },
+        ]) {
+          const filtered = await get(window);
+          expect(filtered.periods).toHaveLength(1);
+          expect(filtered.periods[0].returnPct).toBeCloseTo(expected.returnPct, 10);
+          expect(filtered.totals.returnPct).toBeCloseTo(expected.returnPct, 10);
+          expect(filtered.capitalBasis.plBeforeWindow).toBeCloseTo(all.periods[0].netPl, 6);
+        }
+      });
+    },
+  );
+
+  it("get_statistics starts the window's equity at amount plus the earlier P&L", async () => {
+    await withBlock(async (call) => {
+      const basisOf = async (extra: Record<string, unknown>) =>
+        (
+          (await call("get_statistics", { blockId: "topdays", riskFreeRateAnnualPct: 0, ...extra }))
+            .structuredContent as { capitalBasis: Record<string, number> }
+        ).capitalBasis;
+      const window = { startDate: "2022-01-01", endDate: "2022-12-31" };
+      const before = await basisOf({ endDate: "2021-12-31", capitalBasis: compounding });
+      const inWindow = await basisOf({ ...window, capitalBasis: compounding });
+      expect(inWindow.plBeforeWindow).toBeCloseTo(before.netPl, 6);
+      expect(inWindow.totalReturnPct).toBeCloseTo(
+        (inWindow.netPl / (10_000 + before.netPl)) * 100,
+        10,
+      );
+      const fixed = await basisOf({ ...window, capitalBasis: { mode: "fixed", amount: 10_000 } });
+      expect(fixed).not.toHaveProperty("plBeforeWindow");
+      expect(fixed.totalReturnPct).toBeCloseTo(inWindow.netPl / 100, 10);
+    });
+  });
+});
+
 describe("get_period_returns yearly + capital basis", () => {
   it("groups by year and adds returnPct on a fixed and a compounding basis", async () => {
     await withBlock(async (call) => {

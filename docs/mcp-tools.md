@@ -39,16 +39,24 @@ such as `calculatedAt`, sync times, and market-feed timestamps, remain ISO times
 ### Capital basis and top-day dependence (opt-in)
 
 `get_statistics` and `get_period_returns` accept an optional
-`capitalBasis`: `{ mode: "fixed", amount }` divides every return by the same
-amount; `{ mode: "compounding", amount? }` divides by the amount plus all earlier
-P&L (default amount: the block's resolved starting capital, reported as
-`amountSource`). The basis changes only percentages; dollar figures and trade
+`capitalBasis`: `{ mode: "fixed", amount }` divides every return and drawdown by
+the same amount; `{ mode: "compounding", amount? }` divides a return by the amount
+plus all earlier P&L and a drawdown by the equity peak it falls from (default
+amount: the block's resolved starting capital, reported as `amountSource`).
+`amount` is the capital at the start of the block, not of a date filter: net P&L
+realized before a `year`, `dateRange` or `startDate` window is part of the
+compounding base and reported as `plBeforeWindow`. The exception is
+`get_statistics` without an `amount`, `strategy` or `tickerFilter`: a starting
+capital observed at the start of the window already contains that P&L.
+Percentages are null when the base is not positive. The basis changes only percentages; dollar figures and trade
 sizes stay as logged (combine with `normalizeTo1Lot` on `get_period_returns` for
 fixed size).
 
 - `get_statistics` + `capitalBasis` adds `capitalBasis { mode, amount,
 amountSource, netPl, totalReturnPct, maxDrawdownDollars, maxDrawdownPct }`,
-  computed on amount + cumulative daily net P&L by close date.
+  computed on cumulative daily net P&L by close date. With `compounding`,
+  `maxDrawdownPct` is the largest percentage fall, which can be a different fall
+  than `maxDrawdownDollars`.
 - `get_statistics` + `topDays` (e.g. `[1, 5, 10]`) adds `plWithoutBestDays[{ n,
 pl, removedPl, shareOfTotal, days }]`, `positiveYearShare`, `yearlyNetPl` and
   `topDaysMethodology`. Days are realization (close) dates as in

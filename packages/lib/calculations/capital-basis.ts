@@ -23,9 +23,10 @@ import { getNetPl } from "../utils/equity-curve.ts";
 // ---------------------------------------------------------------------------
 
 /**
- * "fixed": every return is P&L divided by the same `amount`.
+ * "fixed": every percentage is dollars divided by the same `amount`.
  * "compounding": every return is P&L divided by the equity at the start of
- * its period (`amount` plus all earlier P&L).
+ * its period (`amount` plus all earlier P&L), and a drawdown is divided by the
+ * equity peak it falls from.
  */
 export type CapitalBasis =
   { mode: "fixed"; amount: number } | { mode: "compounding"; amount: number };
@@ -65,12 +66,19 @@ export interface CapitalBasisSummary {
   mode: CapitalBasis["mode"];
   amount: number;
   netPl: number;
-  /** netPl / amount, in percent (same for both modes: trade sizes are as logged). */
-  totalReturnPct: number;
-  /** Largest peak-to-trough fall of amount + cumulative daily net P&L, in dollars. */
+  /**
+   * In percent. "fixed": netPl / amount. "compounding": netPl / equity at the
+   * start of the series (amount + P&L before it); null when that is not positive.
+   */
+  totalReturnPct: number | null;
+  /** Largest peak-to-trough fall of cumulative daily net P&L, in dollars. */
   maxDrawdownDollars: number;
-  /** maxDrawdownDollars / peak equity at that peak, in percent. */
-  maxDrawdownPct: number;
+  /**
+   * In percent. "fixed": maxDrawdownDollars / amount. "compounding": the largest
+   * fall relative to its own equity peak, which can be a different fall than the
+   * largest one in dollars; null when the equity at the start is not positive.
+   */
+  maxDrawdownPct: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -147,47 +155,58 @@ function assertBasis(basis: CapitalBasis): void {
   }
 }
 
-/** Total return and drawdown of amount + cumulative daily net P&L. */
+/**
+ * Total return and drawdown of the daily net P&L on the capital basis.
+ *
+ * `plBefore` is the net P&L realized between the moment `amount` refers to and
+ * the first day of `daily` (a date-filtered series). It is part of the
+ * compounding equity; a fixed basis ignores it.
+ */
 export function summarizeCapitalBasis(
   daily: DailyNetPl[],
   basis: CapitalBasis,
+  plBefore = 0,
 ): CapitalBasisSummary {
   assertBasis(basis);
-  let equity = basis.amount;
-  let peak = equity;
+  const startEquity = basis.mode === "fixed" ? basis.amount : basis.amount + plBefore;
+  let netPl = 0;
+  let peakPl = 0;
   let maxDd = 0;
-  let maxDdPct = 0;
+  let maxDdOfPeak = 0;
   for (const d of daily) {
-    equity += d.pl;
-    if (equity > peak) peak = equity;
-    const dd = peak - equity;
-    if (dd > maxDd) {
-      maxDd = dd;
-      maxDdPct = peak > 0 ? (dd / peak) * 100 : 0;
-    }
+    netPl += d.pl;
+    if (netPl > peakPl) peakPl = netPl;
+    const dd = peakPl - netPl;
+    if (dd > maxDd) maxDd = dd;
+    const peakEquity = startEquity + peakPl;
+    if (peakEquity > 0) maxDdOfPeak = Math.max(maxDdOfPeak, dd / peakEquity);
   }
-  const netPl = equity - basis.amount;
+  const defined = startEquity > 0;
   return {
     mode: basis.mode,
     amount: basis.amount,
     netPl,
-    totalReturnPct: (netPl / basis.amount) * 100,
+    totalReturnPct: defined ? (netPl / startEquity) * 100 : null,
     maxDrawdownDollars: maxDd,
-    maxDrawdownPct: maxDdPct,
+    maxDrawdownPct: !defined
+      ? null
+      : (basis.mode === "fixed" ? maxDd / basis.amount : maxDdOfPeak) * 100,
   };
 }
 
 /**
  * Percent return of each period's net P&L on the capital basis. `periods`
- * must be in time order. Compounding divides by amount plus the P&L of all
- * earlier periods; a non-positive base yields null.
+ * must be in time order. Compounding divides by amount plus `plBefore` (net P&L
+ * realized before the first period, for a date-filtered series) plus the P&L of
+ * all earlier periods; a non-positive base yields null.
  */
 export function periodReturnPct(
   periods: Array<{ netPl: number }>,
   basis: CapitalBasis,
+  plBefore = 0,
 ): Array<number | null> {
   assertBasis(basis);
-  let before = 0;
+  let before = plBefore;
   return periods.map((p) => {
     const base = basis.mode === "fixed" ? basis.amount : basis.amount + before;
     before += p.netPl;

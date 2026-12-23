@@ -32,6 +32,7 @@ import {
   filterByStrategy,
   filterByRealizationDateRange,
   filterDailyLogsByDateRange,
+  filterRealizedBefore,
 } from "../shared/filters.ts";
 import { withSyncedBlock, withFullSync } from "../middleware/sync-middleware.ts";
 import { capitalBasisSchema, resolveCapitalBasis } from "../shared/capital-basis.ts";
@@ -516,12 +517,16 @@ export function registerCoreBlockTools(server: McpServer, baseDir: string): void
 
           // Apply filters
           trades = filterByStrategy(trades, strategy);
+          let tradesBeforeWindow = filterRealizedBefore(trades, startDate);
           trades = filterByRealizationDateRange(trades, startDate, endDate);
 
           // Apply ticker filter (supports both explicit ticker columns and legs-derived symbols)
           if (tickerFilter) {
             const tickerLower = tickerFilter.toLowerCase();
-            trades = trades.filter((t) => resolveTradeTicker(t).toLowerCase() === tickerLower);
+            const matchesTicker = (t: Trade): boolean =>
+              resolveTradeTicker(t).toLowerCase() === tickerLower;
+            trades = trades.filter(matchesTicker);
+            tradesBeforeWindow = tradesBeforeWindow.filter(matchesTicker);
           }
 
           if (trades.length === 0) {
@@ -590,7 +595,21 @@ export function registerCoreBlockTools(server: McpServer, baseDir: string): void
             const daily = dailyNetPlByCloseDate(trades);
             if (capitalBasis) {
               const { basis, amountSource } = resolveCapitalBasis(capitalBasis, capital);
-              optIn.capitalBasis = { ...summarizeCapitalBasis(daily, basis), amountSource };
+              // Compounding equity at the start of a date window includes the P&L
+              // realized before it. The exception is a resolved amount observed at
+              // the window's own start (unfiltered by strategy or ticker), which
+              // already contains that P&L.
+              const amountIsAtWindowStart =
+                amountSource !== "input" && amountSource !== "assumed_default" && !isSubsetFiltered;
+              const plBeforeWindow =
+                basis.mode === "compounding" && !amountIsAtWindowStart
+                  ? tradesBeforeWindow.reduce((sum, t) => sum + getNetPl(t), 0)
+                  : 0;
+              optIn.capitalBasis = {
+                ...summarizeCapitalBasis(daily, basis, plBeforeWindow),
+                amountSource,
+                ...(plBeforeWindow !== 0 ? { plBeforeWindow } : {}),
+              };
             }
             if (topDays) {
               const years = positiveYears(daily);
