@@ -8,6 +8,10 @@
  * Claims live beside the market folder, never inside it: that folder may be
  * synced to other machines, where a copied claim would look like a foreign
  * writer that can never be proven dead.
+ *
+ * Only the claim's own files are synced to disk. After a power cut a half-written
+ * claim could not be judged and would block for ever; a claim, release or folder
+ * that is lost or reappears does no harm, because its boot generation is over.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -20,7 +24,7 @@ import {
   canonicalJsonBytes,
   parseCanonicalJsonAddress,
 } from "./canonical-json.ts";
-import { DurableDirectories, syncDirectory } from "./durable-directory.ts";
+import { syncDirectory } from "./durable-directory.ts";
 
 /** Data writers hold the lock for a whole merge, which takes minutes on a dense day. */
 export const DATA_WRITER_LOCK_WAIT_MS = 15 * 60_000;
@@ -35,8 +39,6 @@ export interface PartitionLockOptions {
   staleLockMs?: number;
   /** Maximum time to wait for an earlier or ambiguous claim. Defaults to 5 seconds. */
   lockWaitMs?: number;
-  /** Reuse a caller's record of directories already made durable. */
-  directories?: DurableDirectories;
   /** @internal Test-only crash-boundary hook. */
   beforeRelease?: () => void | Promise<void>;
 }
@@ -195,7 +197,6 @@ async function recoverClaim(
   claimsDir: string,
   token: string,
   staleLockMs: number,
-  directories: DurableDirectories,
 ): Promise<boolean> {
   if (!TOKEN_RE.test(token)) return false;
   const claimPath = path.join(claimsDir, token);
@@ -218,15 +219,13 @@ async function recoverClaim(
   // moves only the exact observed token path, never a constant path that a
   // replacement owner could have acquired (the usual stale-lock ABA race).
   const quarantineDir = path.join(path.dirname(claimsDir), "quarantine");
-  await directories.ensure(quarantineDir);
+  await fs.mkdir(quarantineDir, { recursive: true });
   const quarantinePath = path.join(
     quarantineDir,
     `${token}-${claimStat.ino}-${Math.floor(claimStat.birthtimeMs)}`,
   );
   try {
     await fs.rename(claimPath, quarantinePath);
-    await syncDirectory(claimsDir);
-    await syncDirectory(quarantineDir);
     return true;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -258,7 +257,6 @@ async function publishClaim(claimsDir: string, token: string): Promise<string> {
     }
     await syncDirectory(publishingPath);
     await fs.rename(publishingPath, claimPath);
-    await syncDirectory(claimsDir);
     return claimPath;
   } catch (error) {
     await fs.rm(publishingPath, { recursive: true, force: true });
@@ -289,28 +287,19 @@ async function assignTicket(claimsDir: string, claimPath: string, token: string)
   } finally {
     await handle.close();
   }
-  await syncDirectory(claimPath);
   return ticket.number;
 }
 
-async function releaseClaim(
-  claimsDir: string,
-  claimPath: string,
-  token: string,
-  directories: DurableDirectories,
-): Promise<void> {
+async function releaseClaim(claimsDir: string, claimPath: string, token: string): Promise<void> {
   const owner = await readCanonicalFile<PartitionLockOwner>(path.join(claimPath, "owner.json"));
   if (!validOwner(owner, token) || owner.pid !== process.pid) {
     throw new Error(`Refusing to release a partition claim owned by another writer: ${claimPath}`);
   }
   const releasedDir = path.join(path.dirname(claimsDir), "released");
-  await directories.ensure(releasedDir);
+  await fs.mkdir(releasedDir, { recursive: true });
   const releasedPath = path.join(releasedDir, token);
   await fs.rename(claimPath, releasedPath);
-  await syncDirectory(claimsDir);
-  await syncDirectory(releasedDir);
   await fs.rm(releasedPath, { recursive: true });
-  await syncDirectory(releasedDir);
 }
 
 /**
@@ -333,18 +322,17 @@ export async function withPartitionLock<T>(
 ): Promise<T> {
   const staleLockMs = options.staleLockMs ?? 30_000;
   const lockWaitMs = options.lockWaitMs ?? 5_000;
-  const directories = options.directories ?? new DurableDirectories();
   const digest = partitionIdentityDigest(identity);
   // The first write into a new data folder comes before its market folder exists.
-  await directories.ensure(path.resolve(marketRoot));
+  await fs.mkdir(marketRoot, { recursive: true });
   const lockRoot = path.join(await partitionLocksRoot(marketRoot), digest.slice(0, 2), digest);
   const claimsDir = path.join(lockRoot, "claims");
-  await directories.ensure(claimsDir);
+  await fs.mkdir(claimsDir, { recursive: true });
   const outer = heldLocks.getStore() ?? [];
   if (outer.some((lock) => lock.key === lockRoot && lock.active)) return operation();
   const release = async (claimPath: string, token: string) => {
     await options.beforeRelease?.();
-    await releaseClaim(claimsDir, claimPath, token, directories);
+    await releaseClaim(claimsDir, claimPath, token);
   };
   const token = randomUUID();
   const claimPath = await publishClaim(claimsDir, token);
@@ -395,14 +383,12 @@ export async function withPartitionLock<T>(
             blocked = true;
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-            if (!(await recoverClaim(claimsDir, entry.name, staleLockMs, directories)))
-              blocked = true;
+            if (!(await recoverClaim(claimsDir, entry.name, staleLockMs))) blocked = true;
           }
           continue;
         }
         if (ticket.number < ownTicket || (ticket.number === ownTicket && entry.name < token)) {
-          if (!(await recoverClaim(claimsDir, entry.name, staleLockMs, directories)))
-            blocked = true;
+          if (!(await recoverClaim(claimsDir, entry.name, staleLockMs))) blocked = true;
         }
       }
       if (!blocked) {

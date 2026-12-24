@@ -759,7 +759,6 @@ export class FilePartitionCommitStore implements PartitionCommitRecorder {
     return withPartitionLock(this.marketRootDir, identity, operation, {
       staleLockMs: this.staleLockMs,
       lockWaitMs: this.lockWaitMs,
-      directories: this.directories,
       beforeRelease: () => partitionCommitTestFaults.get(this)?.("before-release-claim"),
     });
   }

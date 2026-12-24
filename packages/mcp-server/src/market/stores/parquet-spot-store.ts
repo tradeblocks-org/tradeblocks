@@ -20,7 +20,7 @@ import {
   withMarketPartitionLock,
   writeSpotPartition,
 } from "../../db/market-datasets.ts";
-import { readParquetFilesSql } from "../../utils/quote-parquet-projection.ts";
+import { escapeSqlLiteral, readParquetFilesSql } from "../../utils/quote-parquet-projection.ts";
 import { StoredDataKeptError, type PartitionImportOptions } from "../../db/parquet-writer.ts";
 
 const DAILY_BAR_MINUTES = 1440;
@@ -279,22 +279,27 @@ export class ParquetSpotStore extends SpotStore {
           stagedRows,
         );
       }
-      // NOT EXISTS, not NOT IN: one bar without a time would make NOT IN drop every stored bar.
-      const retained = `FROM ${readParquetFilesSql([file])} AS stored_bar
-        WHERE NOT EXISTS (
-          SELECT 1 FROM "${staging}" AS new_bar
-           WHERE substr(CAST(new_bar.time AS VARCHAR), 1, 5)
-               = substr(CAST(stored_bar.time AS VARCHAR), 1, 5))`;
-      const reader = await conn.runAndReadAll(`SELECT COUNT(*)::BIGINT ${retained}`);
-      const retainedRows = Number(reader.getRows()[0][0]);
+      // The stored minutes to keep are known, so a plain filter does; a join per day would
+      // make a long re-import several times slower. A bar without a time is always kept.
+      const keep = missing.map((minute) => `'${escapeSqlLiteral(minute)}'`).join(", ");
+      const retained = `FROM ${readParquetFilesSql([file])}
+        WHERE ${MINUTE_SQL} IN (${keep}) OR time IS NULL`;
+      let retainedRows = 0;
+      if (missing.length > 0) {
+        const reader = await conn.runAndReadAll(`SELECT COUNT(*)::BIGINT ${retained}`);
+        retainedRows = Number(reader.getRows()[0][0]);
+      }
       await writeSpotPartition(conn, {
         dataDir,
         ticker,
         date,
         // Stored files may lack a column the new rows have, or hold an extra one.
-        selectQuery: `SELECT * FROM (
-            SELECT * FROM "${staging}" UNION ALL BY NAME SELECT * ${retained}
-          ) ORDER BY time`,
+        selectQuery:
+          retainedRows === 0
+            ? `SELECT * FROM "${staging}"`
+            : `SELECT * FROM (
+                SELECT * FROM "${staging}" UNION ALL BY NAME SELECT * ${retained}
+              ) ORDER BY time`,
         quality: { inputRows: stagedRows + retainedRows + droppedRows, droppedRows },
       });
     });
