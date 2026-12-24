@@ -1569,7 +1569,14 @@ export class MarketIngestor {
 
   async computeVixContext(opts: ComputeVixContextOptions): Promise<IngestResult> {
     // Pure read-from-cache + compute + write. No provider call.
-    await this.exclusive(() => this.deps.stores.enriched.computeContext(opts.from, opts.to));
+    try {
+      await this.exclusive(() => this.deps.stores.enriched.computeContext(opts.from, opts.to));
+    } catch (error) {
+      // Reported, not thrown: a refresh whose price downloads all failed on a new
+      // installation must still return those errors.
+      if (!(error instanceof NoMarketDataError)) throw error;
+      return { status: "error", rowsWritten: 0, error: error.message };
+    }
     return {
       status: "ok",
       rowsWritten: 0,

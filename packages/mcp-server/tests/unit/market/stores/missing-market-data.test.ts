@@ -137,6 +137,19 @@ describe("first import into an empty folder", () => {
     expect(result).toMatchObject({ status: "ok", rowsWritten: minuteBars.length });
   });
 
+  it("returns the price errors of a refresh that stored nothing", async () => {
+    const result = await new MarketIngestor({
+      stores,
+      dataRoot: fixture.ctx.dataDir,
+      providerFactory: () => ({ ...provider, fetchBars: async () => [] }),
+    }).refresh({ asOf: DATE, spotTickers: ["VIX"] });
+    expect(result.status).toBe("error");
+    expect(result.errors).toEqual([
+      expect.stringMatching(/^spot VIX: .*zero rows/),
+      expect.stringMatching(/^vix context: No market data at all/),
+    ]);
+  });
+
   it("works for quotes", async () => {
     const result = await ingestor().ingestQuotes({ tickers: [CALL], from: DATE, to: DATE });
     expect(result).toMatchObject({ status: "ok", rowsWritten: 1 });

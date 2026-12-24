@@ -199,6 +199,18 @@ describe("tools/greeks-attribution.ts — trading-days coverage", () => {
   });
 
   it("getCoverage reports 0 totalDates for an empty range", async () => {
+    await stores.spot.writeBars("SPX", "2025-01-02", [
+      {
+        ticker: "SPX",
+        date: "2025-01-02",
+        time: "09:30",
+        open: 100,
+        high: 101,
+        low: 99,
+        close: 100,
+        volume: 0,
+      },
+    ]);
     const coverage = await stores.spot.getCoverage("SPX", "2030-01-01", "2030-01-31");
     expect(coverage.totalDates).toBe(0);
   });
