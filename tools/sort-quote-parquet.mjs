@@ -266,9 +266,8 @@ async function worker(workerId, queue, dryRun, results, totals) {
 
 async function main() {
   const args = parseArgs(process.argv);
-  // Receipts, not the folder itself: every writer keeps its locks in .provenance too.
-  const provenanceHeads = resolve(ROOT, "..", ".provenance", "heads");
-  if (!args.dryRun && existsSync(provenanceHeads)) {
+  const provenanceRoot = resolve(ROOT, "..", ".provenance");
+  if (!args.dryRun && existsSync(provenanceRoot)) {
     throw new Error(
       `Refusing an in-place bypass rewrite of provenance-managed partitions under ${ROOT}. ` +
         `Rewrite through the canonical partition writer instead.`,

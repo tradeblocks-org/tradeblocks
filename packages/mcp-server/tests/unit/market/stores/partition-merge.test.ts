@@ -3,9 +3,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { DuckDBInstance } from "@duckdb/node-api";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { withMarketPartitionLock } from "../../../../src/db/market-datasets.ts";
+import { partitionLocksRoot } from "../../../../src/market/provenance/partition-lock.ts";
+import { runPartitionCommitAttempt } from "../../../../src/market/provenance/partition-commit-attempt.ts";
+import { FilePartitionCommitStore } from "../../../../src/market/provenance/partition-commit-store.ts";
 import { MarketIngestor } from "../../../../src/market/ingestor/index.ts";
 import { createMarketStores } from "../../../../src/market/stores/index.ts";
 import {
@@ -303,6 +306,42 @@ describe("spot partitions", () => {
 
 describe("partition lock", () => {
   const partition = { ticker: "SPX", date: DATE };
+  const market = () => join(fixture.ctx.dataDir, "market");
+  const lockEntries = () =>
+    (readdirSync(market(), { recursive: true }) as string[]).filter((name) =>
+      /lock|claims|released|quarantine|owner\.json|ticket\.json/.test(name),
+    );
+
+  it("leaves nothing of a lock inside the market folder", async () => {
+    const spot = new ParquetSpotStore(fixture.ctx);
+    const quote = new ParquetQuoteStore(fixture.ctx);
+    await spot.writeBars("SPX", DATE, bars("SPX", 0, 3, 100));
+    await spot.writeBars("SPX", DATE, bars("SPX", 1, 3, 200));
+    await quote.writeQuotes("SPX", DATE, quotes(CALL, 0, 3, 10));
+    expect(readdirSync(market()).sort()).toEqual(["option_quote_minutes", "spot"]);
+
+    // Publishing keeps its receipts in the market folder, but not its lock.
+    await runPartitionCommitAttempt(
+      { attemptId: "lock-place", recorder: new FilePartitionCommitStore(market()) },
+      () => spot.writeBars("SPX", DATE, bars("SPX", 0, 5, 300)),
+    );
+    expect(existsSync(join(market(), ".provenance", "heads"))).toBe(true);
+    expect(lockEntries()).toEqual([]);
+    expect(await partitionLocksRoot(market())).toMatch(/market\.locks$/);
+    expect(existsSync(await partitionLocksRoot(market()))).toBe(true);
+  });
+
+  it("keeps the market folder free of locks while a writer holds one", async () => {
+    await withMarketPartitionLock(fixture.ctx.dataDir, "spot", partition, async () => {
+      expect(lockEntries()).toEqual([]);
+    });
+  });
+
+  it("finds the same lock through a link to the market folder", async () => {
+    const link = join(fixture.ctx.dataDir, "linked-market");
+    symlinkSync(market(), link);
+    expect(await partitionLocksRoot(link)).toBe(await partitionLocksRoot(market()));
+  });
 
   it("runs a nested call directly and lets a later caller in after release", async () => {
     const lock = <T>(operation: () => Promise<T>) =>

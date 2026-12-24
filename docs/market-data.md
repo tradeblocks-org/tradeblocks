@@ -529,14 +529,16 @@ another source than the stored data, it replaces a contract (quotes) or a day
   (`greeks_source`, `gamma_source`, `source`). Rows that name neither count as
   another source than rows that do. Two unlabelled downloads count as the same
   source, even if they came from different vendors, because nothing stored says so.
-- Spot: the source is the bar size. A daily bar, which is stored at 09:30, never
+- Spot: the source is the bar size, taken from the smallest step between bars. An
+  imported file with a single bar for a day has no recognizable size. A daily bar, which is stored at 09:30, never
   replaces a day of minute bars. Spot rows store no vendor, so a change of vendor
   is not detected.
 
 A refusal is an error, never a quiet skip. Everything acceptable is saved first,
 then the operation fails with the contracts or tickers it left alone and why
 (`StoredDataKeptError`; `details.reason: "stored_data_kept"` in a tool result). A
-refresh finishes its remaining tickers before it reports the failure. A refresh
+refresh finishes its remaining tickers, and an import its remaining days, before it
+reports the failure. Indicators are recomputed for the days that were saved. A refresh
 with `--provenance` stops at the first failure, as before.
 
 **Replacing on purpose.** `import_flat_file` with `on_existing: "replace"` replaces
@@ -554,7 +556,9 @@ writes fail and leave it untouched; move it aside before importing that date aga
 **One writer at a time.** Every write of a partition holds that partition's lock,
 from reading the stored rows to replacing the file, so two processes on one machine
 cannot lose each other's rows. `tools/sort-quote-parquet.mjs` and the archive import
-use the same lock. Locks live in `market/.provenance/locks`. A lock left by a
+use the same lock. Locks live in a folder beside the market folder, `market.locks`,
+found through the market folder's real path. They are never inside it, because the
+market folder may be synced to other machines. Do not sync `market.locks`. A lock left by a
 process that no longer runs on this machine is taken over after 30 seconds. A lock
 left by another machine or container never is: writes to that partition then fail
 after 15 minutes with the lock's path, and its folder in `claims/` can be removed
@@ -564,6 +568,11 @@ Per-ticker `fetch_quotes` collects its accepted rows and writes them when they
 reach `PENDING_QUOTE_FLUSH_ROW_THRESHOLD = 32,768`, and at the end, including after
 a later provider request failed. A ticker is always collected whole. Repeated
 ticker arguments keep the last accepted batch.
+
+Versions before this one kept a lock only while publishing with provenance, in
+`market/.provenance/locks`. That folder is no longer read or written. An old and a new
+version do not see each other's locks, so stop every program that writes market data,
+including running MCP servers, before switching versions.
 
 DuckDB storage (without `TRADEBLOCKS_PARQUET=true`) keeps spot bars in a table with
 keyed `INSERT OR REPLACE`: it never deletes other minutes, but has no bar-size check.

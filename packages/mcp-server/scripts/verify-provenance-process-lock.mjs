@@ -3,12 +3,14 @@
 import { spawn } from "node:child_process";
 import {
   closeSync,
+  existsSync,
   fsyncSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -66,9 +68,7 @@ async function worker(jobPath) {
 
 async function claimHolder(marketRoot, digest, token) {
   const claimPath = join(
-    marketRoot,
-    ".provenance",
-    "locks",
+    `${realpathSync(marketRoot)}.locks`,
     digest.slice(0, 2),
     digest,
     "claims",
@@ -100,10 +100,11 @@ async function claimHolder(marketRoot, digest, token) {
   );
   syncPath(ownerPath);
   syncPath(ticketPath);
-  for (let directory = claimPath; directory !== marketRoot; directory = dirname(directory)) {
+  const parent = dirname(realpathSync(marketRoot));
+  for (let directory = claimPath; directory !== parent; directory = dirname(directory)) {
     syncPath(directory);
   }
-  syncPath(marketRoot);
+  syncPath(parent);
   process.stdout.write("READY\n");
   await new Promise(() => setInterval(() => undefined, 60_000));
 }
@@ -216,15 +217,16 @@ async function verify() {
     );
     const quarantine = readdirSync(
       join(
-        marketRoot,
-        ".provenance",
-        "locks",
+        `${realpathSync(marketRoot)}.locks`,
         killedDigest.slice(0, 2),
         killedDigest,
         "quarantine",
       ),
     );
     if (quarantine.length !== 1) throw new Error("killed claim was not quarantined exactly once");
+    if (existsSync(join(marketRoot, ".provenance", "locks"))) {
+      throw new Error("a lock was left inside the market folder");
+    }
 
     console.log(
       "verify-provenance-process-lock: OK (two-process linear chain, matching target/head, killed-owner recovery)",

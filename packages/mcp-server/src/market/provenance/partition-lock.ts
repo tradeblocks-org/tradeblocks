@@ -4,6 +4,10 @@
  * A writer publishes a uniquely named claim directory, takes the next ticket
  * and waits until no earlier claim is left. A claim whose process is provably
  * gone is moved aside after `staleLockMs`; anything ambiguous blocks.
+ *
+ * Claims live beside the market folder, never inside it: that folder may be
+ * synced to other machines, where a copied claim would look like a foreign
+ * writer that can never be proven dead.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -49,6 +53,14 @@ type HeldLocksSlot = { [HELD_LOCKS_KEY]?: AsyncLocalStorage<readonly HeldLock[]>
 const heldLocks = ((globalThis as HeldLocksSlot)[HELD_LOCKS_KEY] ??= new AsyncLocalStorage<
   readonly HeldLock[]
 >());
+
+/**
+ * The lock folder of a market folder: its real path plus `.locks`. Resolving
+ * links first gives every process that opens the same folder the same locks.
+ */
+export async function partitionLocksRoot(marketRoot: string): Promise<string> {
+  return `${await fs.realpath(marketRoot)}.locks`;
+}
 
 /** Stable file-name-safe name of a partition, shared by its lock, events and head. */
 export function partitionIdentityDigest(identity: PartitionLockIdentity): string {
@@ -323,12 +335,13 @@ export async function withPartitionLock<T>(
   const lockWaitMs = options.lockWaitMs ?? 5_000;
   const directories = options.directories ?? new DurableDirectories();
   const digest = partitionIdentityDigest(identity);
-  const lockRoot = path.join(marketRoot, ".provenance", "locks", digest.slice(0, 2), digest);
+  // The first write into a new data folder comes before its market folder exists.
+  await directories.ensure(path.resolve(marketRoot));
+  const lockRoot = path.join(await partitionLocksRoot(marketRoot), digest.slice(0, 2), digest);
   const claimsDir = path.join(lockRoot, "claims");
   await directories.ensure(claimsDir);
-  const key = await fs.realpath(claimsDir);
   const outer = heldLocks.getStore() ?? [];
-  if (outer.some((lock) => lock.key === key && lock.active)) return operation();
+  if (outer.some((lock) => lock.key === lockRoot && lock.active)) return operation();
   const release = async (claimPath: string, token: string) => {
     await options.beforeRelease?.();
     await releaseClaim(claimsDir, claimPath, token, directories);
@@ -405,7 +418,7 @@ export async function withPartitionLock<T>(
           `(another writer holds it; if none is running on any machine, remove its folder in claims/)`,
       );
     }
-    const held: HeldLock = { key, active: true };
+    const held: HeldLock = { key: lockRoot, active: true };
     try {
       return await heldLocks.run([...outer, held], operation);
     } finally {

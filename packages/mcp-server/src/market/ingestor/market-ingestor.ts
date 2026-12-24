@@ -37,7 +37,12 @@ import {
   type AffectedByTicker,
   type RecomputedRange,
 } from "../../utils/enrichment-recompute.ts";
-import { StoredDataKeptError, type PartitionImportOptions } from "../../db/parquet-writer.ts";
+import {
+  StoredDataKeptError,
+  describeRefusals,
+  noteRefusal,
+  type PartitionImportOptions,
+} from "../../db/parquet-writer.ts";
 
 export interface MarketIngestorDeps {
   stores: MarketStores;
@@ -143,7 +148,6 @@ function providerErrorMessage(error: unknown): string {
 }
 
 const STORED_DATA_KEPT = "stored_data_kept";
-const MAX_LISTED_REFUSALS = 20;
 
 const TIMESPAN_MINUTES: Readonly<Record<string, number>> = {
   "1m": 1,
@@ -153,35 +157,12 @@ const TIMESPAN_MINUTES: Readonly<Record<string, number>> = {
   "1d": 1440,
 };
 
-/**
- * Run one partition write. When the store kept stored data instead of the new
- * rows, note it and carry on, so the remaining tickers and dates still get
- * theirs; `withRefusals` then fails the operation with the whole list.
- *
- * @returns new rows that were not written
- */
-async function noteRefusal(refusals: string[], write: () => Promise<void>): Promise<number> {
-  try {
-    await write();
-    return 0;
-  } catch (error) {
-    if (!(error instanceof StoredDataKeptError)) throw error;
-    console.warn(`[market-ingestor] ${error.message}`);
-    refusals.push(error.message);
-    return error.refusedRows;
-  }
-}
-
 function withRefusals(result: IngestResult, refusals: readonly string[]): IngestResult {
   if (refusals.length === 0) return result;
-  const listed = refusals.slice(0, MAX_LISTED_REFUSALS);
-  if (refusals.length > listed.length) {
-    listed.push(`and ${refusals.length - listed.length} more (see details.refusals)`);
-  }
   return {
     ...result,
     status: "error",
-    error: [result.error, ...listed].filter(Boolean).join("; "),
+    error: [result.error, describeRefusals(refusals)].filter(Boolean).join("; "),
     details: { ...(result.details ?? {}), reason: STORED_DATA_KEPT, refusals: [...refusals] },
   };
 }

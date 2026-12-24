@@ -205,6 +205,37 @@ export class StoredDataKeptError extends Error {
   }
 }
 
+const MAX_LISTED_REFUSALS = 20;
+
+/**
+ * Run one partition write of a longer run. When the store kept stored data
+ * instead of the new rows, note it and carry on, so the remaining days and
+ * tickers still get theirs. The caller must fail the run afterwards when
+ * `refusals` is not empty. Any other error is thrown at once.
+ *
+ * @returns new rows that were not written
+ */
+export async function noteRefusal(refusals: string[], write: () => Promise<void>): Promise<number> {
+  try {
+    await write();
+    return 0;
+  } catch (error) {
+    if (!(error instanceof StoredDataKeptError)) throw error;
+    console.warn(`[market-data] ${error.message}`);
+    refusals.push(error.message);
+    return error.refusedRows;
+  }
+}
+
+/** The noted refusals as one message of bounded length. */
+export function describeRefusals(refusals: readonly string[]): string {
+  const more = refusals.length - MAX_LISTED_REFUSALS;
+  return [
+    ...refusals.slice(0, MAX_LISTED_REFUSALS),
+    ...(more > 0 ? [`and ${more} more refused`] : []),
+  ].join("; ");
+}
+
 const MIN_PARTITION_ROW_FRACTION = 0.5;
 
 /** Datasets whose partitions may not silently lose most of their rows. */

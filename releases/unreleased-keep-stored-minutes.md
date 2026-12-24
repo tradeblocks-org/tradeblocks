@@ -15,6 +15,12 @@ by minute. A new value replaces the same minute; everything else stays.
   to replace a partition, for example to take out a bad minute; it logs what it removed.
 - A replacement with fewer than half of the stored rows is now refused for spot bars
   too, not only for quotes.
-- Two programs writing the same file on one machine now wait for each other.
+- `import_market_csv` and `import_from_database` carry on after a refused day, recompute
+  indicators for the days they saved, and end as an error that lists the refused days.
+- Two programs writing the same file on one machine now wait for each other. Their locks
+  are in a new folder beside the market folder, `market.locks`; do not sync it.
+
+**Before upgrading,** stop every program that writes market data, including running MCP
+servers. An old and a new version do not see each other's locks.
 
 See "Repeat writes never remove stored minutes" in `docs/market-data.md`.
