@@ -86,8 +86,10 @@ the rows after the close only repeat the last quote. `replay_trade`,
 `batch_exit_analysis` therefore use such a day only up to 13:00 ET. An entry, exit or
 trigger after that has no price on that day. `earlyCloses` names the days, per trade where
 a tool covers several. In `replay_trade`, `notes` also says what was asked for after the
-close (`replayNotes` in `analyze_exit_triggers` and `decompose_greeks`). In a trade held over several days only the short day is cut.
-The calendar covers 2013 to 2030; a replay with a day outside it ends as an error.
+close (`replayNotes` in `analyze_exit_triggers` and `decompose_greeks`). An
+`actual_exit_timestamp` after the close has no price either: it is compared with the last
+price, and `actualExitNote` says so. In a trade held over several days only the short day
+is cut. The calendar covers 2013 to 2030; a replay with a day outside it ends as an error.
 
 SPX options trade until 13:15 ET on such a day. Those last 15 minutes are not used, just as
 a full day ends at 16:00 here although SPX options trade until 16:15.

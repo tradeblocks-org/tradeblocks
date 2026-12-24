@@ -14,7 +14,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import { handleReplayTrade } from "./replay.ts";
-import { earlyCloseNote } from "../utils/early-close.ts";
+import { EARLY_CLOSE_TIME, earlyCloseNote } from "../utils/early-close.ts";
 import {
   calendarDate,
   checkAgainstPosition,
@@ -234,6 +234,8 @@ export type AnalyzeExitTriggersToolResult = ReturnType<typeof analyzeExitTrigger
   replayNotes?: string[];
   /** Days on which the market closed early: no trigger can fire after that close. */
   earlyCloses?: string[];
+  /** Set when the actual exit was given for a time after an early close. */
+  actualExitNote?: string;
 };
 
 // ---------------------------------------------------------------------------
@@ -370,8 +372,18 @@ export async function handleAnalyzeExitTriggers(
       ? buildExplicitLegClockNote(open_time, close_time)
       : undefined;
 
+  const [exitDate, exitTime] = (actual_exit_timestamp ?? "").split(" ");
+  const actualExitNote =
+    replayResult.earlyCloses?.includes(exitDate) && exitTime > EARLY_CLOSE_TIME
+      ? `The actual exit at ${actual_exit_timestamp} is after the early close and has no price.` +
+        (analysisResult.overall.actualExit
+          ? ` It is compared with the last price, at ${analysisResult.overall.actualExit.timestamp}.`
+          : "")
+      : undefined;
+
   return {
     ...analysisResult,
+    ...(actualExitNote ? { actualExitNote } : {}),
     ...(clockNote ? { clockNote } : {}),
     ...(replayResult.notes ? { replayNotes: replayResult.notes } : {}),
     ...(replayResult.earlyCloses ? { earlyCloses: replayResult.earlyCloses } : {}),
@@ -530,6 +542,7 @@ export function registerExitAnalysisTools(
         const parts = [result.overall.summary, ...(result.legGroups ?? []).map(groupText)];
         if (result.clockNote) parts.push(`Note: ${result.clockNote}`);
         for (const date of result.earlyCloses ?? []) parts.push(`Note: ${earlyCloseNote(date)}`);
+        if (result.actualExitNote) parts.push(result.actualExitNote);
         const summary = parts.join(" ");
         return createToolOutput(summary, result);
       } catch (error) {

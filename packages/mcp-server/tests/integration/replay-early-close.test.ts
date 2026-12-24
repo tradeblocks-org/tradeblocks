@@ -148,6 +148,33 @@ describe("exit tools", () => {
     expect(nextDay.overall.firstToFire?.firedAt).toBe(`${MON} 15:45`);
   });
 
+  it("says that an actual exit after the early close has no price", async () => {
+    const run = (actual_exit_timestamp: string, threshold = 100) =>
+      handleAnalyzeExitTriggers(
+        {
+          legs,
+          open_date: WED,
+          close_date: SHORT,
+          multiplier: 100,
+          triggers: [{ type: "profitTarget", threshold }],
+          actual_exit_timestamp,
+        } as Parameters<typeof handleAnalyzeExitTriggers>[0],
+        fixture.ctx.dataDir,
+        stores,
+        fixture.ctx.conn,
+      );
+    const late = await run(`${SHORT} 15:45`);
+    expect(late.overall.actualExit?.timestamp).toBe(`${SHORT} 13:00`);
+    expect(late.actualExitNote).toBe(
+      `The actual exit at ${SHORT} 15:45 is after the early close and has no price. ` +
+        `It is compared with the last price, at ${SHORT} 13:00.`,
+    );
+    expect((await run(`${SHORT} 15:45`, 50_000)).actualExitNote).toMatch(/has no price\.$/);
+    for (const usual of [`${SHORT} 12:30`, `${WED} 15:45`]) {
+      expect(await run(usual)).not.toHaveProperty("actualExitNote");
+    }
+  });
+
   /** Two one-day trades in block `b`: trade 0 on a full day, trade 1 on the short day. */
   async function seedTrades() {
     const { conn } = fixture.ctx;
