@@ -7,12 +7,17 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   closeConnection,
+  downgradeToReadOnly,
   getConnection,
+  getConnectionMode,
   getCurrentConnection,
+  upgradeToReadWrite,
+  withConnectionLease,
 } from "../../../../src/db/connection.ts";
 import { createMarketStores, type MarketStores } from "../../../../src/market/stores/index.ts";
 import { TickerRegistry } from "../../../../src/market/tickers/registry.ts";
 import { registerMarketFetchTools } from "../../../../src/tools/market-fetch.ts";
+import { leaseToolHandlers } from "../../../../src/tools/middleware/connection-lease.ts";
 import {
   candidateDays,
   filesByDate,
@@ -309,6 +314,40 @@ describe("import_option_archive", () => {
     expect(await chainCount("2026-01-20")).toBe(3);
     expect(await quoteCount("2026-01-20")).toBe(6);
     expect(leftoverBackups("2026-01-20")).toEqual([]);
+  });
+
+  it("another tool's upgrade and downgrade between two days does not cut the import", async () => {
+    // Prod (SPXW 2020-12-22, 2021-01-14, 2021-01-19): any block tool called during an
+    // import (withSyncedBlock: upgrade, sync, downgrade) closed the process-wide handle
+    // the import was writing with: bad_weak_ptr on the next day, then
+    // "connection disconnected" for every later one. Leased as in index.ts.
+    const leased = new McpServer({ name: "option-archive-leased", version: "1.0.0" });
+    const leasedClient = new Client({ name: "option-archive-leased-client", version: "1.0.0" });
+    registerMarketFetchTools(leaseToolHandlers(leased), dataDir, stores);
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await leased.connect(st);
+    await leasedClient.connect(ct);
+    const writeChain = stores.chain.writeFromSelect.bind(stores.chain);
+    jest.spyOn(stores.chain, "writeFromSelect").mockImplementationOnce(async (...a) => {
+      const written = await writeChain(...a);
+      await withConnectionLease(async () => {
+        await upgradeToReadWrite(dataDir, { fallbackToReadOnly: true });
+        await downgradeToReadOnly(dataDir);
+      });
+      return written;
+    });
+    const out = await leasedClient.callTool({
+      name: "import_option_archive",
+      arguments: { path: archive, underlying: "SPX", from: "2026-01-16", to: "2026-01-20" },
+    });
+    await leasedClient.close();
+    await leased.close();
+    const r = out.structuredContent as unknown as Result;
+    expect(r.days.errors).toEqual([]);
+    expect(r.days.ok.map((d) => d.date)).toEqual(["2026-01-16", "2026-01-20"]);
+    expect(await quoteCount("2026-01-20")).toBe(12);
+    // the import's own downgrade, the last one, still releases the write handle
+    expect(getConnectionMode()).toBe("read_only");
   });
 
   it("a failed chain write on a new day leaves no quote partition behind", async () => {

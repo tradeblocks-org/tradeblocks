@@ -27,13 +27,13 @@
  * (judged by DuckDB's own parser, see assertReadOnlyStatements): a COPY into the
  * data root would otherwise be allowed. The confirm=true mutation path locks the
  * read-write instance it just opened; that instance is closed and replaced by a
- * fresh, unrestricted read-only one when the mutation ends (downgradeToReadOnly).
+ * fresh, unrestricted read-only one when the mutation ends (withExclusiveReadWrite).
  */
 
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DuckDBInstance, StatementType, type DuckDBConnection } from "@duckdb/node-api";
-import { getConnection, getStoredOpenConfig } from "./connection.ts";
+import { ensureReadOnly, getStoredOpenConfig } from "./connection.ts";
 
 /** Quote a value as a DuckDB SQL string literal. */
 function sqlString(value: string): string {
@@ -89,8 +89,9 @@ export interface QuerySandbox {
  * a query cannot modify stored data through this instance whatever it contains.
  */
 export async function openQuerySandbox(dataDir: string, dataRoot: string): Promise<QuerySandbox> {
-  // Ensures the database exists and the stored paths/limits below are set.
-  await getConnection(dataDir);
+  // Ensures the database exists, the stored paths/limits below are set, and no
+  // read-write handle in this process blocks the ATTACH.
+  await ensureReadOnly(dataDir);
   const cfg = getStoredOpenConfig();
   if (!cfg.dbPath) {
     throw new Error("run_sql sandbox: database path is not initialised");

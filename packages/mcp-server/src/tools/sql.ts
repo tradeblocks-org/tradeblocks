@@ -31,7 +31,7 @@ import * as path from "path";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { DuckDBDateValue, type DuckDBConnection } from "@duckdb/node-api";
-import { upgradeToReadWrite, downgradeToReadOnly } from "../db/connection.ts";
+import { withExclusiveReadWrite } from "../db/connection.ts";
 import {
   assertReadOnlyStatements,
   lockDownConnection,
@@ -512,12 +512,11 @@ export function registerSQLTools(server: McpServer, baseDir: string): void {
 
       try {
         if (destructive && confirm) {
-          // Upgrade to read-write for mutations, then lock the instance down so the
+          // Open read-write for mutations, then lock the instance down so the
           // statement cannot read outside --data-root, reach the network or change
-          // configuration. downgradeToReadOnly closes this instance and reopens a
-          // fresh, unrestricted read-only one for the server's other tools.
-          try {
-            const rwConn = await upgradeToReadWrite(baseDir);
+          // configuration. No other tool call sees this instance; afterwards a fresh,
+          // unrestricted read-only one is opened for them.
+          return await withExclusiveReadWrite(baseDir, async (rwConn) => {
             await lockDownConnection(rwConn, sandboxAllowedDirectories(getDataRoot(baseDir)));
             const result = await rwConn.run(query);
             const changed = Number(result.rowsChanged);
@@ -525,9 +524,7 @@ export function registerSQLTools(server: McpServer, baseDir: string): void {
               operation,
               rowsAffected: changed,
             });
-          } finally {
-            await downgradeToReadOnly(baseDir);
-          }
+          });
         }
 
         // Execute SELECT query with timeout on a locked-down, read-only instance
