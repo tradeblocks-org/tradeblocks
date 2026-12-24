@@ -183,6 +183,8 @@ export function registerMarketFetchTools(
       description:
         "Fetch the historical option contract list for one or more underlyings over a date range. " +
         "Writes contract metadata to market.option_chain. Capability-gated on provider.fetchContractList. " +
+        "A repeat fetch replaces the day's chain, but never with one that has under half the stored contracts. Days without trading are skipped and listed in details.nonTradingDays. " +
+        "A chain that looks incomplete beside the previous session is saved and the result is status 'error' naming it. " +
         "Use for pre-populating the contract universe before running backtests or enriching quotes.",
       inputSchema: z.object({
         underlyings: z
@@ -210,7 +212,8 @@ export function registerMarketFetchTools(
             ? `Unsupported: ${result.error}`
             : dry_run
               ? `[DRY RUN] Would fetch chain for ${underlyings.join(", ")}`
-              : `${result.status}: wrote ${result.rowsWritten} contract rows`;
+              : `${result.status}: wrote ${result.rowsWritten} contract rows` +
+                (result.status === "error" ? ` — ${result.error}` : "");
         return createToolOutput(summary, result);
       } finally {
         await downgradeToReadOnly(baseDir);
@@ -233,7 +236,7 @@ export function registerMarketFetchTools(
         "  spot_bars      → market.spot                 — partition {ticker, date}\n" +
         "  option_quotes  → market.option_quote_minutes — partition {underlying, date}\n" +
         "  option_chain   → market.option_chain         — partition {underlying, date}\n\n" +
-        "The SELECT must output the target store's canonical columns in order. Writes are single-partition: every row must belong to the named partition. Quotes and spot bars merge by minute into what is stored; on_existing='replace' replaces the partition and is the way to remove a bad minute. option_chain always replaces its partition. Options always use Parquet partitions; spot bars follow the configured storage mode.",
+        "The SELECT must output the target store's canonical columns in order. Writes are single-partition: every row must belong to the named partition. Quotes and spot bars merge by minute into what is stored; on_existing='replace' replaces the partition and is the way to remove a bad minute. option_chain always replaces its partition: exact copies are dropped, and a day without trading or a chain with under half the stored contracts is refused. Options always use Parquet partitions; spot bars follow the configured storage mode.",
       inputSchema: z.object({
         file_path: z
           .string()

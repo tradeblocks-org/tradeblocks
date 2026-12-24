@@ -158,6 +158,23 @@ export interface PartitionImportOptions {
   replaceExisting?: boolean;
 }
 
+/**
+ * A write did not store everything it was given. Whatever was acceptable is
+ * already saved when this is thrown; `writtenRows` counts the rows written and
+ * `refusedRows` the new rows that were not.
+ */
+export class PartitionRefusalError extends Error {
+  readonly writtenRows: number;
+  readonly refusedRows: number;
+
+  constructor(message: string, writtenRows: number, refusedRows: number) {
+    super(message);
+    this.name = "PartitionRefusalError";
+    this.writtenRows = writtenRows;
+    this.refusedRows = refusedRows;
+  }
+}
+
 /** Stored rows that a write kept because the new ones came from another source. */
 export interface KeptStoredData {
   /** Contract, or ticker for spot bars. */
@@ -177,10 +194,8 @@ const MAX_NAMED_KEPT = 10;
  * do not cover every stored minute. Rows that were acceptable are already saved
  * when this is thrown; `writtenRows` and `refusedRows` count the new rows.
  */
-export class StoredDataKeptError extends Error {
+export class StoredDataKeptError extends PartitionRefusalError {
   readonly kept: readonly KeptStoredData[];
-  readonly writtenRows: number;
-  readonly refusedRows: number;
 
   constructor(
     partition: string,
@@ -197,32 +212,39 @@ export class StoredDataKeptError extends Error {
       )
       .join("; ");
     const more = kept.length > MAX_NAMED_KEPT ? `; and ${kept.length - MAX_NAMED_KEPT} more` : "";
-    super(`Stored data kept, new data refused for ${partition}: ${named}${more}`);
+    super(
+      `Stored data kept, new data refused for ${partition}: ${named}${more}`,
+      writtenRows,
+      refusedRows,
+    );
     this.name = "StoredDataKeptError";
     this.kept = kept;
-    this.writtenRows = writtenRows;
-    this.refusedRows = refusedRows;
   }
 }
 
 const MAX_LISTED_REFUSALS = 20;
 
 /**
- * Run one partition write of a longer run. When the store kept stored data
- * instead of the new rows, note it and carry on, so the remaining days and
+ * Run one partition write of a longer run. When the store refused some or all of
+ * the new rows, note it and carry on, so the remaining days and
  * tickers still get theirs. The caller must fail the run afterwards when
  * `refusals` is not empty. Any other error is thrown at once.
  *
  * @returns new rows that were not written
  */
-export async function noteRefusal(refusals: string[], write: () => Promise<void>): Promise<number> {
+export async function noteRefusal(
+  refusals: string[],
+  write: () => Promise<void>,
+  onRefusal?: (refusal: PartitionRefusalError) => void,
+): Promise<number> {
   try {
     await write();
     return 0;
   } catch (error) {
-    if (!(error instanceof StoredDataKeptError)) throw error;
+    if (!(error instanceof PartitionRefusalError)) throw error;
     console.warn(`[market-data] ${error.message}`);
     refusals.push(error.message);
+    onRefusal?.(error);
     return error.refusedRows;
   }
 }

@@ -17,16 +17,55 @@ import * as path from "path";
 import { ChainStore } from "./chain-store.ts";
 import type { ContractRow, CoverageReport } from "./types.ts";
 import { buildReadChainSQL } from "./chain-sql.ts";
-import { listPartitionValues } from "./coverage.ts";
-import { resolveMarketDir, writeChainPartition } from "../../db/market-datasets.ts";
+import { isKnownNonTradingDay, listPartitionValues } from "./coverage.ts";
+import {
+  resolveMarketDir,
+  withMarketPartitionLock,
+  writeChainPartition,
+} from "../../db/market-datasets.ts";
+import { PartitionRefusalError } from "../../db/parquet-writer.ts";
 
 function escapeSqlLiteral(value: string): string {
   return value.replace(/'/g, "''");
 }
 
+/** One chain file by its own columns, without the ones its folder names would add. */
+function chainFileSql(file: string): string {
+  return `read_parquet('${escapeSqlLiteral(file)}', hive_partitioning=false)`;
+}
+
+/** A chain with fewer distinct contracts than this share of another one is not believed. */
+const MIN_CHAIN_FRACTION = 0.5;
+const MAX_NAMED_CONTRACTS = 10;
+
+/** A chain write that was refused, wholly or in part, or saved but looks incomplete. */
+export class ChainRefusedError extends PartitionRefusalError {
+  /** Whether a chain was written; false when the stored state is unchanged. */
+  readonly saved: boolean;
+
+  constructor(
+    partition: { underlying: string; date: string },
+    problems: readonly string[],
+    counts: { writtenRows: number; refusedRows: number; saved: boolean },
+  ) {
+    super(
+      `Option chain underlying=${partition.underlying} date=${partition.date}: ${problems.join("; ")}`,
+      counts.writtenRows,
+      counts.refusedRows,
+    );
+    this.name = "ChainRefusedError";
+    this.saved = counts.saved;
+  }
+}
+
 export class ParquetChainStore extends ChainStore {
-  async writeChain(underlying: string, date: string, rows: ContractRow[]): Promise<void> {
-    if (rows.length === 0) return;
+  async writeChain(
+    underlying: string,
+    date: string,
+    rows: ContractRow[],
+  ): Promise<{ rowCount: number }> {
+    if (rows.length === 0) return { rowCount: 0 };
+    this.refuseNonTradingDay({ underlying, date }, rows.length);
     const staging = `_chain_write_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     await this.ctx.conn.run(
       `CREATE TEMP TABLE "${staging}" (
@@ -56,19 +95,9 @@ export class ParquetChainStore extends ChainStore {
         `INSERT INTO "${staging}" VALUES ${placeholders}`,
         params as (string | number | boolean | null | bigint)[],
       );
-      await writeChainPartition(this.ctx.conn, {
-        dataDir: this.ctx.dataDir,
-        underlying,
-        date,
-        selectQuery: `SELECT * FROM "${staging}"`,
-        quality: { inputRows: rows.length, droppedRows: 0 },
-      });
+      return await this.publishStaged(staging, { underlying, date });
     } finally {
-      try {
-        await this.ctx.conn.run(`DROP TABLE IF EXISTS "${staging}"`);
-      } catch {
-        /* best-effort */
-      }
+      await this.dropTable(staging);
     }
   }
 
@@ -76,14 +105,169 @@ export class ParquetChainStore extends ChainStore {
     partition: { underlying: string; date: string },
     selectSql: string,
   ): Promise<{ rowCount: number }> {
-    const { rowCount } = await writeChainPartition(this.ctx.conn, {
-      dataDir: this.ctx.dataDir,
-      underlying: partition.underlying,
-      date: partition.date,
-      selectQuery: selectSql,
-      quality: { kind: "writer-input-complete" },
+    this.refuseNonTradingDay(partition, 0);
+    const staging = `_chain_import_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    try {
+      await this.ctx.conn.run(`CREATE TEMP TABLE "${staging}" AS ${selectSql}`);
+      return await this.publishStaged(staging, partition);
+    } finally {
+      await this.dropTable(staging);
+    }
+  }
+
+  private refuseNonTradingDay(
+    partition: { underlying: string; date: string },
+    refusedRows: number,
+  ): void {
+    if (!isKnownNonTradingDay(partition.date)) return;
+    throw new ChainRefusedError(partition, ["not a trading day, nothing was written"], {
+      writtenRows: 0,
+      refusedRows,
+      saved: false,
     });
-    return { rowCount };
+  }
+
+  private partitionFile(underlying: string, date: string): string {
+    return path.join(
+      resolveMarketDir(this.ctx.dataDir),
+      "option_chain",
+      `underlying=${underlying}`,
+      `date=${date}`,
+      "data.parquet",
+    );
+  }
+
+  private async dropTable(name: string): Promise<void> {
+    try {
+      await this.ctx.conn.run(`DROP TABLE IF EXISTS "${name}"`);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  /** Rows and distinct contracts. Copies of a contract count once, so removing them is no loss. */
+  private async chainSize(from: string): Promise<{ rows: number; contracts: number }> {
+    const reader = await this.ctx.conn.runAndReadAll(
+      `SELECT COUNT(*)::BIGINT, COUNT(DISTINCT ticker)::BIGINT FROM ${from}`,
+    );
+    const [rows, contracts] = reader.getRows()[0];
+    return { rows: Number(rows), contracts: Number(contracts) };
+  }
+
+  /** Publish the staged chain under the partition's lock; see `ChainStore.writeChain`. */
+  private async publishStaged(
+    staging: string,
+    partition: { underlying: string; date: string },
+  ): Promise<{ rowCount: number }> {
+    const { conn, dataDir } = this.ctx;
+    const file = this.partitionFile(partition.underlying, partition.date);
+    const conflicts = `${staging}_conflicts`;
+    const accepted = `${staging}_accepted`;
+    return withMarketPartitionLock(dataDir, "option_chain", partition, async () => {
+      try {
+        const problems: string[] = [];
+        const stored = existsSync(file) ? chainFileSql(file) : null;
+        await conn.run(
+          `CREATE TEMP TABLE "${conflicts}" AS
+           SELECT ticker FROM (SELECT DISTINCT * FROM "${staging}")
+            GROUP BY ticker HAVING COUNT(*) > 1`,
+        );
+        const conflicting = (
+          await conn.runAndReadAll(`SELECT ticker FROM "${conflicts}" ORDER BY ticker`)
+        )
+          .getRows()
+          .map((row) => String(row[0]));
+        // IS NOT DISTINCT FROM: a contract without a ticker is compared like any other.
+        const isConflict = (row: string) =>
+          `EXISTS (SELECT 1 FROM "${conflicts}" AS c WHERE c.ticker IS NOT DISTINCT FROM ${row}.ticker)`;
+        const keepStored =
+          stored !== null && conflicting.length > 0
+            ? `UNION ALL BY NAME
+               SELECT * FROM (SELECT DISTINCT * FROM ${stored} AS s WHERE ${isConflict("s")})
+               QUALIFY COUNT(*) OVER (PARTITION BY ticker) = 1`
+            : "";
+        await conn.run(
+          `CREATE TEMP TABLE "${accepted}" AS
+           SELECT DISTINCT * FROM "${staging}" AS n WHERE NOT ${isConflict("n")} ${keepStored}`,
+        );
+        if (conflicting.length > 0) {
+          const named = conflicting.slice(0, MAX_NAMED_CONTRACTS).join(", ");
+          const more = conflicting.length - MAX_NAMED_CONTRACTS;
+          problems.push(
+            `${conflicting.length} contract(s) arrived more than once with different details and ` +
+              `were not taken: ${named}${more > 0 ? ` and ${more} more` : ""}`,
+          );
+        }
+
+        const staged = await this.chainSize(`"${staging}"`);
+        const next = await this.chainSize(`"${accepted}"`);
+        const refuseAll = (problem: string) =>
+          new ChainRefusedError(partition, [...problems, problem], {
+            writtenRows: 0,
+            refusedRows: staged.rows,
+            saved: false,
+          });
+        if (next.contracts === 0) throw refuseAll("no usable contract, nothing was written");
+        if (stored !== null) {
+          const current = await this.chainSize(stored);
+          if (next.contracts < current.contracts * MIN_CHAIN_FRACTION) {
+            throw refuseAll(
+              `stored chain kept: the new one has ${next.contracts} distinct contracts, ` +
+                `the stored one ${current.contracts}`,
+            );
+          }
+        }
+
+        const { rowCount } = await writeChainPartition(conn, {
+          dataDir,
+          ...partition,
+          selectQuery: `SELECT * FROM "${accepted}" ORDER BY ticker`,
+          quality: {
+            inputRows: Math.max(staged.rows, next.rows),
+            droppedRows: Math.max(staged.rows - next.rows, 0),
+          },
+        });
+        const incomplete = await this.incompleteAgainstPrevious(partition, next.contracts);
+        if (incomplete) problems.push(incomplete);
+        if (problems.length > 0) {
+          const refused = await this.chainSize(
+            `(SELECT * FROM "${staging}" AS n WHERE ${isConflict("n")})`,
+          );
+          throw new ChainRefusedError(partition, problems, {
+            writtenRows: rowCount,
+            refusedRows: refused.rows,
+            saved: true,
+          });
+        }
+        return { rowCount };
+      } finally {
+        await this.dropTable(accepted);
+        await this.dropTable(conflicts);
+      }
+    });
+  }
+
+  /** Why a saved chain looks incomplete beside the previous stored session, or null. */
+  private async incompleteAgainstPrevious(
+    { underlying, date }: { underlying: string; date: string },
+    contracts: number,
+  ): Promise<string | null> {
+    const dir = path.dirname(path.dirname(this.partitionFile(underlying, date)));
+    const previous = listPartitionValues(dir, "date")
+      .filter((day) => /^\d{4}-\d{2}-\d{2}$/.test(day) && day < date && !isKnownNonTradingDay(day))
+      .at(-1);
+    if (previous === undefined) return null;
+    try {
+      const before = await this.chainSize(chainFileSql(this.partitionFile(underlying, previous)));
+      if (contracts >= before.contracts * MIN_CHAIN_FRACTION) return null;
+      return (
+        `saved, but probably incomplete: ${contracts} distinct contracts, ` +
+        `the previous stored session ${previous} has ${before.contracts}`
+      );
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      return `saved, but not compared: the chain of ${previous} could not be read (${why})`;
+    }
   }
 
   /**

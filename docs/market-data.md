@@ -544,8 +544,22 @@ with `--provenance` stops at the first failure, as before.
 **Replacing on purpose.** `import_flat_file` with `on_existing: "replace"` replaces
 the whole partition and logs what it removed. This is also how to take out a bad
 minute: import the day without it. `import_option_archive` does the same with
-`onExisting: "replace"`. Spot replacement needs Parquet storage. `option_chain`
-imports always replace their partition.
+`onExisting: "replace"`. Spot replacement needs Parquet storage.
+
+**Option chains** have no minutes to merge, so a new chain always replaces the day's
+stored one, from `fetch_chain`, `refresh_market_data` and both import tools. Rules:
+
+- Exact copies of a contract are dropped.
+- A contract that arrives twice with different details is not taken. Its stored row stays.
+- Days without trading are never written. `fetch_chain` skips those inside a range and
+  lists them in `details.nonTradingDays`; an import for one fails.
+- A chain with under half the _distinct_ contracts stored for that day is refused.
+- A chain with under half the distinct contracts of the previous stored session is saved,
+  but reported, because it is probably incomplete. An archive import of a deliberately
+  narrow selection is reported the same way on its first day.
+
+Each report is an error, `ChainRefusedError`, with `details.reason: "chain_refused"` from
+`fetch_chain` and `refresh_market_data`. The other days and names are finished first.
 
 **Shrink guard.** A replacement with fewer than half of the stored rows is refused
 (`QuotePartitionShrinkError`, `SpotPartitionShrinkError`) before anything changes.
