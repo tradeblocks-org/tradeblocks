@@ -18,6 +18,7 @@ import * as path from "path";
 import {
   XNYS_SESSION_CALENDAR_SUPPORTED_FROM,
   XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH,
+  enumerateXnysSessions,
   isXnysSessionDate,
 } from "../provenance/xnys-session-calendar.ts";
 
@@ -119,4 +120,36 @@ export function listExcludedXnysPartitionValues(dir: string, from: string, to: s
       return error instanceof TypeError;
     }
   });
+}
+
+/** Today's calendar date in New York, YYYY-MM-DD. */
+function easternToday(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+/**
+ * XNYS sessions in the inclusive range [from, to] that are not in `present`.
+ *
+ * Only sessions that can be judged are reported: the range is clipped to the
+ * bounded XNYS calendar, and `today` and later are left out because their data
+ * may not exist yet. Dates outside the calendar are therefore neither present
+ * nor missing here; an empty list proves nothing about them.
+ */
+export function listMissingXnysSessions(
+  present: readonly string[],
+  from: string,
+  to: string,
+  today: string = easternToday(),
+): string[] {
+  const stored = new Set(present);
+  // Compare bounds as text, like listXnysSessionPartitionValues: callers pass open-ended ones.
+  return enumerateXnysSessions(
+    XNYS_SESSION_CALENDAR_SUPPORTED_FROM,
+    XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH,
+  ).filter((date) => date >= from && date <= to && date < today && !stored.has(date));
 }

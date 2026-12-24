@@ -24,7 +24,7 @@ import type {
   WindowQuoteRow,
   GreekColumn,
 } from "./types.ts";
-import { listXnysSessionPartitionValues } from "./coverage.ts";
+import { listMissingXnysSessions, listXnysSessionPartitionValues } from "./coverage.ts";
 import { isXnysSessionDate } from "../provenance/xnys-session-calendar.ts";
 import {
   resolveMarketDir,
@@ -695,14 +695,12 @@ export class ParquetQuoteStore extends QuoteStore {
       "option_quote_minutes",
       `underlying=${underlying}`,
     );
-    if (!existsSync(dir)) {
-      return { earliest: null, latest: null, missingDates: [], totalDates: 0 };
-    }
+    // An absent folder lists as no partitions, so every session is missing.
     const dates = listXnysSessionPartitionValues(dir, from, to);
     return {
       earliest: dates[0] ?? null,
       latest: dates[dates.length - 1] ?? null,
-      missingDates: [],
+      missingDates: listMissingXnysSessions(dates, from, to),
       totalDates: dates.length,
     };
   }
