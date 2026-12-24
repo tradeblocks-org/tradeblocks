@@ -3,9 +3,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { DuckDBInstance } from "@duckdb/node-api";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { writeChainPartition } from "../../../../src/db/market-datasets.ts";
+import {
+  withMarketPartitionLock,
+  writeChainPartition,
+} from "../../../../src/db/market-datasets.ts";
+import { runPartitionCommitAttempt } from "../../../../src/market/provenance/partition-commit-attempt.ts";
+import { FilePartitionCommitStore } from "../../../../src/market/provenance/partition-commit-store.ts";
 import { MarketIngestor } from "../../../../src/market/ingestor/index.ts";
 import { createMarketStores } from "../../../../src/market/stores/index.ts";
 import { isKnownNonTradingDay } from "../../../../src/market/stores/coverage.ts";
@@ -49,6 +55,8 @@ function chain(date: string, count: number, first = 0): ContractRow[] {
     exercise_style: "european",
   }));
 }
+// Captured before any lock is held, so what it starts counts as another writer.
+const lockFree = AsyncLocalStorage.snapshot();
 const fileOf = (date: string) =>
   join(fixture.ctx.dataDir, `market/option_chain/underlying=SPX/date=${date}/data.parquet`);
 const strikes = async (date: string) =>
@@ -233,7 +241,76 @@ describe("a short chain", () => {
   });
 });
 
+describe("an empty or damaged day", () => {
+  it("refuses no contracts on a trading day, with or without a stored chain", async () => {
+    const refusal = { name: "ChainRefusedError", saved: false, writtenRows: 0 };
+    await expect(store.writeChain("SPX", TUE, [])).rejects.toMatchObject(refusal);
+    await store.writeChain("SPX", TUE, chain(TUE, 5));
+    await expect(store.writeChain("SPX", TUE, [])).rejects.toMatchObject(refusal);
+    expect(await strikes(TUE)).toHaveLength(5);
+  });
+
+  it("does not judge a weekday outside the calendar, which may have been a holiday", async () => {
+    expect(await store.writeChain("SPX", "2019-07-04", [])).toEqual({ rowCount: 0 });
+  });
+
+  it("names a damaged stored file and how to recover, and leaves it alone", async () => {
+    await store.writeChain("SPX", TUE, chain(TUE, 5));
+    writeFileSync(fileOf(TUE), "damaged");
+    await expect(store.writeChain("SPX", TUE, chain(TUE, 5))).rejects.toMatchObject({
+      name: "ChainRefusedError",
+      saved: false,
+      message: expect.stringMatching(/stored chain could not be read.*move .*data\.parquet aside/s),
+    });
+    expect(readFileSync(fileOf(TUE), "utf8")).toBe("damaged");
+  });
+
+  it("records copies as no loss and a contract not taken as dropped", async () => {
+    const recorder = new FilePartitionCommitStore(join(fixture.ctx.dataDir, "market"));
+    const rows = chain(TUE, 4);
+    const attempt = await runPartitionCommitAttempt({ attemptId: "copies", recorder }, () =>
+      store.writeChain("SPX", TUE, [...rows, ...rows]),
+    );
+    expect(attempt.receipts[0].receipt.quality).toEqual({
+      inputRows: 4,
+      writtenRows: 4,
+      droppedRows: 0,
+    });
+  });
+});
+
 describe("two writers", () => {
+  it("runs an import that reads its own target under the lock", async () => {
+    await store.writeChain("SPX", TUE, chain(TUE, 10));
+    const instance = await DuckDBInstance.create(":memory:");
+    const conn = await instance.connect();
+    try {
+      const other = new ParquetChainStore({ ...fixture.ctx, conn });
+      let rewrite: Promise<unknown> = Promise.resolve();
+      // The rewrite starts while the lock is held and must see the 12 contracts written under it.
+      await withMarketPartitionLock(
+        fixture.ctx.dataDir,
+        "option_chain",
+        { underlying: "SPX", date: TUE },
+        async () => {
+          rewrite = lockFree(() =>
+            other.writeFromSelect(
+              { underlying: "SPX", date: TUE },
+              `SELECT * FROM read_parquet('${fileOf(TUE)}', hive_partitioning=false)`,
+            ),
+          );
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          await store.writeChain("SPX", TUE, chain(TUE, 12));
+        },
+      );
+      expect(await rewrite).toEqual({ rowCount: 12 });
+      expect(await strikes(TUE)).toHaveLength(12);
+    } finally {
+      conn.closeSync();
+      instance.closeSync();
+    }
+  });
+
   it("cannot slip a short chain past a full one, and leave no lock in the market folder", async () => {
     const instance = await DuckDBInstance.create(":memory:");
     const conn = await instance.connect();
@@ -349,6 +426,37 @@ describe("MarketIngestor", () => {
       ["error", 8],
       ["ok", 100],
     ]);
+  });
+
+  it("fails a refresh whose chain comes back empty, and finishes the other names", async () => {
+    await store.writeChain("SPX", FRI, chain(FRI, 100));
+    const result = await ingestor({ [`SPX ${TUE}`]: 0 }).refresh({
+      asOf: TUE,
+      spotTickers: ["SPX"],
+      chainUnderlyings: ["SPX", "QQQ"],
+      computeVixContext: false,
+    });
+    expect(result.status).toBe("error");
+    expect(result.errors).toEqual([
+      expect.stringMatching(/^chain SPX: .*2026-01-20: no contracts were delivered/),
+    ]);
+    expect(result.perOperation.chain.map((r) => [r.status, r.rowsWritten])).toEqual([
+      ["error", 0],
+      ["ok", 100],
+    ]);
+  });
+
+  it("lists empty weekdays outside the calendar instead of failing the backfill", async () => {
+    const result = await ingestor({ "SPX 2019-07-04": 0 }).ingestChain({
+      underlyings: ["SPX"],
+      from: "2019-07-03",
+      to: "2019-07-05",
+    });
+    expect(result).toMatchObject({
+      status: "ok",
+      rowsWritten: 200,
+      details: { emptyDays: ["2019-07-04"] },
+    });
   });
 
   it("reports a refused chain import as an error", async () => {

@@ -17,7 +17,7 @@ import * as path from "path";
 import { ChainStore } from "./chain-store.ts";
 import type { ContractRow, CoverageReport } from "./types.ts";
 import { buildReadChainSQL } from "./chain-sql.ts";
-import { isKnownNonTradingDay, listPartitionValues } from "./coverage.ts";
+import { isKnownNonTradingDay, isKnownTradingDay, listPartitionValues } from "./coverage.ts";
 import {
   resolveMarketDir,
   withMarketPartitionLock,
@@ -64,8 +64,15 @@ export class ParquetChainStore extends ChainStore {
     date: string,
     rows: ContractRow[],
   ): Promise<{ rowCount: number }> {
-    if (rows.length === 0) return { rowCount: 0 };
     this.refuseNonTradingDay({ underlying, date }, rows.length);
+    if (rows.length === 0) {
+      if (!isKnownTradingDay(date)) return { rowCount: 0 };
+      throw new ChainRefusedError(
+        { underlying, date },
+        ["no contracts were delivered for a trading day, nothing was written"],
+        { writtenRows: 0, refusedRows: 0, saved: false },
+      );
+    }
     const staging = `_chain_write_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     await this.ctx.conn.run(
       `CREATE TEMP TABLE "${staging}" (
@@ -107,12 +114,27 @@ export class ParquetChainStore extends ChainStore {
   ): Promise<{ rowCount: number }> {
     this.refuseNonTradingDay(partition, 0);
     const staging = `_chain_import_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    try {
-      await this.ctx.conn.run(`CREATE TEMP TABLE "${staging}" AS ${selectSql}`);
-      return await this.publishStaged(staging, partition);
-    } finally {
-      await this.dropTable(staging);
-    }
+    // The SELECT may read the very file it replaces, so it runs under the lock too.
+    return this.locked(partition, async () => {
+      try {
+        await this.ctx.conn.run(`CREATE TEMP TABLE "${staging}" AS ${selectSql}`);
+        return await this.publishStaged(staging, partition);
+      } finally {
+        await this.dropTable(staging);
+      }
+    });
+  }
+
+  private locked<T>(
+    partition: { underlying: string; date: string },
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    return withMarketPartitionLock(
+      this.ctx.dataDir,
+      "option_chain",
+      { underlying: partition.underlying, date: partition.date },
+      operation,
+    );
   }
 
   private refuseNonTradingDay(
@@ -163,10 +185,29 @@ export class ParquetChainStore extends ChainStore {
     const file = this.partitionFile(partition.underlying, partition.date);
     const conflicts = `${staging}_conflicts`;
     const accepted = `${staging}_accepted`;
-    return withMarketPartitionLock(dataDir, "option_chain", partition, async () => {
+    return this.locked(partition, async () => {
       try {
         const problems: string[] = [];
+        const staged = await this.chainSize(`(SELECT DISTINCT * FROM "${staging}")`);
+        const refuseAll = (problem: string) =>
+          new ChainRefusedError(partition, [...problems, problem], {
+            writtenRows: 0,
+            refusedRows: staged.rows,
+            saved: false,
+          });
         const stored = existsSync(file) ? chainFileSql(file) : null;
+        let current: { rows: number; contracts: number } | null = null;
+        if (stored !== null) {
+          try {
+            current = await this.chainSize(stored);
+          } catch (error) {
+            const why = error instanceof Error ? error.message : String(error);
+            throw refuseAll(
+              `the stored chain could not be read, so nothing was written (${why}); ` +
+                `move ${file} aside and fetch the day again`,
+            );
+          }
+        }
         await conn.run(
           `CREATE TEMP TABLE "${conflicts}" AS
            SELECT ticker FROM (SELECT DISTINCT * FROM "${staging}")
@@ -183,8 +224,7 @@ export class ParquetChainStore extends ChainStore {
         const keepStored =
           stored !== null && conflicting.length > 0
             ? `UNION ALL BY NAME
-               SELECT * FROM (SELECT DISTINCT * FROM ${stored} AS s WHERE ${isConflict("s")})
-               QUALIFY COUNT(*) OVER (PARTITION BY ticker) = 1`
+               SELECT DISTINCT * FROM ${stored} AS s WHERE ${isConflict("s")}`
             : "";
         await conn.run(
           `CREATE TEMP TABLE "${accepted}" AS
@@ -199,40 +239,28 @@ export class ParquetChainStore extends ChainStore {
           );
         }
 
-        const staged = await this.chainSize(`"${staging}"`);
         const next = await this.chainSize(`"${accepted}"`);
-        const refuseAll = (problem: string) =>
-          new ChainRefusedError(partition, [...problems, problem], {
-            writtenRows: 0,
-            refusedRows: staged.rows,
-            saved: false,
-          });
         if (next.contracts === 0) throw refuseAll("no usable contract, nothing was written");
-        if (stored !== null) {
-          const current = await this.chainSize(stored);
-          if (next.contracts < current.contracts * MIN_CHAIN_FRACTION) {
-            throw refuseAll(
-              `stored chain kept: the new one has ${next.contracts} distinct contracts, ` +
-                `the stored one ${current.contracts}`,
-            );
-          }
+        if (current !== null && next.contracts < current.contracts * MIN_CHAIN_FRACTION) {
+          throw refuseAll(
+            `stored chain kept: the new one has ${next.contracts} distinct contracts, ` +
+              `the stored one ${current.contracts}`,
+          );
         }
 
+        // Copies of a row are the same data, so only contracts not taken count as dropped.
+        const refused = await this.chainSize(
+          `(SELECT DISTINCT * FROM "${staging}" AS n WHERE ${isConflict("n")})`,
+        );
         const { rowCount } = await writeChainPartition(conn, {
           dataDir,
           ...partition,
           selectQuery: `SELECT * FROM "${accepted}" ORDER BY ticker`,
-          quality: {
-            inputRows: Math.max(staged.rows, next.rows),
-            droppedRows: Math.max(staged.rows - next.rows, 0),
-          },
+          quality: { inputRows: next.rows + refused.rows, droppedRows: refused.rows },
         });
         const incomplete = await this.incompleteAgainstPrevious(partition, next.contracts);
         if (incomplete) problems.push(incomplete);
         if (problems.length > 0) {
-          const refused = await this.chainSize(
-            `(SELECT * FROM "${staging}" AS n WHERE ${isConflict("n")})`,
-          );
           throw new ChainRefusedError(partition, problems, {
             writtenRows: rowCount,
             refusedRows: refused.rows,

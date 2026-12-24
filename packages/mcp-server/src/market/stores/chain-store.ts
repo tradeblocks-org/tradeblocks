@@ -20,7 +20,9 @@ export abstract class ChainStore {
    *
    * Exact copies of a contract are dropped. These are refused, and reported by
    * throwing `ChainRefusedError` once everything acceptable is saved:
-   *   - a day without trading, and a chain without any contract: nothing is written;
+   *   - a day without trading: nothing is written;
+   *   - a chain without any contract: nothing is written. Only a weekday outside the
+   *     exchange calendar, which may have been a holiday, returns 0 rows instead;
    *   - a contract that arrives with different details: left out, its stored row stays;
    *   - a chain with under half the distinct contracts stored for that day: the
    *     stored chain stays.

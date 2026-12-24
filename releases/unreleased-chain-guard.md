@@ -5,6 +5,8 @@ contract could replace a full chain, and a contract listed twice was stored twic
 
 - Exact copies of a contract are dropped. A contract that arrives twice with different
   details is not taken, and its stored row stays.
+- An answer without any contract on a trading day ends as an error. It used to pass
+  silently.
 - A chain with under half the distinct contracts stored for that day is refused.
 - A chain with under half the distinct contracts of the previous stored session is saved,
   but the call ends as an error that names the day. `import_option_archive` lists such a

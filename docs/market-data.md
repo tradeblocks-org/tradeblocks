@@ -553,7 +553,11 @@ stored one, from `fetch_chain`, `refresh_market_data` and both import tools. Rul
 - A contract that arrives twice with different details is not taken. Its stored row stays.
 - Days without trading are never written. `fetch_chain` skips those inside a range and
   lists them in `details.nonTradingDays`; an import for one fails.
+- An answer without any contract on a trading day is reported and changes nothing. Weekdays
+  before 2022 may have been holidays, so `fetch_chain` lists those in `details.emptyDays`.
 - A chain with under half the _distinct_ contracts stored for that day is refused.
+- If the stored file is damaged, nothing is written; move the named file aside and fetch the
+  day again.
 - A chain with under half the distinct contracts of the previous stored session is saved,
   but reported, because it is probably incomplete. An archive import of a deliberately
   narrow selection is reported the same way on its first day.

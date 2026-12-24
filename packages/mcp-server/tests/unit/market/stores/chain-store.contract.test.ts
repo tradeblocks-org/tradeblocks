@@ -55,8 +55,10 @@ describe.each([
     expect(read.every((r) => r.date === "2025-01-06")).toBe(true);
   });
 
-  it("writeChain empty array is a no-op", async () => {
-    await store.writeChain("SPX", "2025-01-06", []);
+  it("writeChain refuses an empty array on a trading day and writes nothing", async () => {
+    await expect(store.writeChain("SPX", "2025-01-06", [])).rejects.toThrow(
+      /no contracts were delivered for a trading day/,
+    );
     await refreshViews(fixture);
     const read = await store.readChain("SPX", "2025-01-06");
     expect(read).toEqual([]);

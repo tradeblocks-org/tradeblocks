@@ -1,5 +1,5 @@
 import type { MarketStores } from "../stores/index.ts";
-import { isKnownNonTradingDay } from "../stores/coverage.ts";
+import { isKnownNonTradingDay, isKnownTradingDay } from "../stores/coverage.ts";
 import type { MarketDataProvider, BarRow, MinuteQuote } from "../../utils/market-provider.ts";
 import { getProvider } from "../../utils/market-provider.ts";
 import { MassiveProvider } from "../../utils/providers/massive.ts";
@@ -1263,6 +1263,8 @@ export class MarketIngestor {
 
     let totalRows = 0;
     const refusals: string[] = [];
+    // Weekdays outside the calendar without contracts: a holiday or missing data, not known which.
+    const unjudgedEmptyDays: string[] = [];
 
     for (const underlying of opts.underlyings) {
       const upperUnderlying = underlying.toUpperCase();
@@ -1294,7 +1296,8 @@ export class MarketIngestor {
           throw error;
         }
 
-        if (result.contracts.length === 0) continue;
+        // An empty answer goes to the store too, which refuses it on a trading day.
+        if (result.contracts.length === 0 && !isKnownTradingDay(date)) unjudgedEmptyDays.push(date);
 
         // Map ContractReference → ContractRow (add underlying, date, compute dte).
         const rows = result.contracts.map((c) => ({
@@ -1321,12 +1324,16 @@ export class MarketIngestor {
       }
     }
 
+    const details = {
+      ...listed,
+      ...(unjudgedEmptyDays.length > 0 ? { emptyDays: [...new Set(unjudgedEmptyDays)] } : {}),
+    };
     return withRefusals(
       {
         status: "ok",
         rowsWritten: totalRows,
         dateRange: { from: opts.from, to: opts.to },
-        ...(listed ? { details: listed } : {}),
+        ...(Object.keys(details).length > 0 ? { details } : {}),
       },
       refusals,
       CHAIN_REFUSED,

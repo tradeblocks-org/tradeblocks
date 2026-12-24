@@ -38,6 +38,15 @@ export function isKnownNonTradingDay(date: string): boolean {
   return !isXnysSessionDate(date);
 }
 
+/** Whether `date` is certainly a trading day: a session of the bounded XNYS calendar. */
+export function isKnownTradingDay(date: string): boolean {
+  return (
+    date >= XNYS_SESSION_CALENDAR_SUPPORTED_FROM &&
+    date <= XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH &&
+    !isKnownNonTradingDay(date)
+  );
+}
+
 /**
  * Enumerate Hive-partition values present under `dir`. Each matching
  * subdirectory must be shaped `{partitionKey}=VALUE/` and must contain
