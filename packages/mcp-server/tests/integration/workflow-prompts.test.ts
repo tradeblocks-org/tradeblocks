@@ -145,6 +145,7 @@ const EXISTING_TOOL_NAMES = [
   "filter_curve",
   "find_predictive_fields",
   "get_backtest_help",
+  "get_benchmark_alpha",
   "get_block_info",
   "get_correlation_matrix",
   "get_field_statistics",
