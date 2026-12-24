@@ -506,63 +506,76 @@ Examples:
 | `import_from_api { target_table: "intraday", ticker: "SPX", timespan: "1m", from, to }` | `fetch_bars { tickers: ["SPX"], timespan: "1m", from, to }`                                                                |
 | `import_from_api { target_table: "date_context", from, to }`                            | `fetch_bars { tickers: ["VIX","VIX9D","VIX3M"], timespan: "1d", from, to }` followed by `compute_vix_context { from, to }` |
 
-## Quote-partition writes and shrink protection
+## Repeat writes never remove stored minutes
 
 Parquet minute quotes share one file per `(underlying, date)`:
-`market/option_quote_minutes/underlying=X/date=YYYY-MM-DD/data.parquet`.
-`ParquetQuoteStore.writeQuotes(underlying, date, quotes)`, including per-ticker
-`fetch_quotes`, replaces **all minutes for exactly the tickers present in the
-incoming batch**, not the entire date. Every existing row for another ticker
-is retained, including stored prices, timestamps, Greeks and source/rate
-provenance. Retained legacy DOUBLE Greeks are not rounded to REAL. Incoming
-Greeks are staged as REAL; when retained rows carry legacy DOUBLE Greeks,
-the merged file widens incoming Greeks to DOUBLE. Retained values are always
-exact. Empty `writeQuotes` batches are no-ops.
+`market/option_quote_minutes/underlying=X/date=YYYY-MM-DD/data.parquet`. Spot bars
+share one per `(ticker, date)`: `market/spot/ticker=X/date=YYYY-MM-DD/data.parquet`.
+Every download and import into them (`fetch_bars`, `fetch_quotes`,
+`refresh_market_data`, the CSV, database and flat-file imports) merges by minute:
 
-Supply a complete ticker-date batch: a later batch for the same ticker
-replaces that ticker's earlier minutes rather than appending to them. Bulk
-ingestion collects a complete underlying-date batch before writing. Per-ticker
-`fetch_quotes` also accumulates accepted rows across its requested tickers.
-After each complete ticker, it flushes and clears all pending partitions when
-their accepted rows reach `PENDING_QUOTE_FLUSH_ROW_THRESHOLD = 32,768`; the
-final flush publishes whatever remains, including earlier successful tickers
-when a later provider request fails. Pending rows are bounded by the threshold
-plus one ticker's accepted batch, not a strict hard cap: a single ticker is
-still collected whole. A 79-ticker, 391-minute date (30,889 rows) stays in one
-publication; larger requests may publish the same partition in several
-flushes, retaining tickers from previous flushes through merge-on-write.
-Repeated ticker arguments retain the last accepted batch without duplicating
-stored rows. A fresh partition requires no merge read.
+- A new row replaces the stored row of the same contract (or ticker) and minute,
+  price and Greeks together.
+- Stored minutes that did not arrive stay, exactly as stored. Legacy DOUBLE
+  Greeks are not rounded to REAL.
+- Rows of the same source with another Greeks revision merge too; each row keeps
+  its own `greeks_revision`.
 
-Quote-partition writes use read-merge-replace without a per-partition lock;
-callers must serialize concurrent writers to the same `(underlying, date)`.
+**Sources are not mixed inside a contract or day.** When the new data comes from
+another source than the stored data, it replaces a contract (quotes) or a day
+(spot) only if it covers every stored minute. Otherwise the stored data stays.
 
-In contrast, Parquet `writeFromSelect`, used by `import_flat_file` for
-`option_quotes`, intentionally replaces the **whole partition** with the
-selected rows. Use a complete underlying-date selection for that entrance.
-The DuckDB adapter uses keyed `INSERT OR REPLACE`; it does not delete other
-contracts or minutes absent from its input.
+- Quotes: the source is the vendor and the quote type that the rows name
+  (`greeks_source`, `gamma_source`, `source`). Rows that name neither count as
+  another source than rows that do. Two unlabelled downloads count as the same
+  source, even if they came from different vendors, because nothing stored says so.
+- Spot: the source is the bar size, taken from the smallest step between bars. An
+  imported file with a single bar for a day has no recognizable size. A daily bar, which is stored at 09:30, never
+  replaces a day of minute bars. Spot rows store no vendor, so a change of vendor
+  is not detected.
 
-Both Parquet entrances publish through `writeQuoteMinutesPartition`, retaining
-canonical columns, `(ticker, time)` ordering, atomic replacement and existing
-provenance recording. The atomic writer privately guards quote publications:
-`MIN_QUOTE_PARTITION_ROW_FRACTION = 0.5` refuses a candidate with fewer than
-half the existing rows. Exactly half is accepted. This catches large
-accidental truncations while allowing smaller corrections; it is not proof
-that a day's coverage is complete.
+A refusal is an error, never a quiet skip. Everything acceptable is saved first,
+then the operation fails with the contracts or tickers it left alone and why
+(`StoredDataKeptError`; `details.reason: "stored_data_kept"` in a tool result). A
+refresh finishes its remaining tickers, and an import its remaining days, before it
+reports the failure. Indicators are recomputed for the days that were saved. A refresh
+with `--provenance` stops at the first failure, as before.
 
-Refusal throws `QuotePartitionShrinkError`, whose message names the underlying
-and date, existing row count, candidate row count and threshold. It happens
-before file replacement or provenance publication; the existing file remains
-unchanged and the prepared sidecar is removed. There is no force option.
-The check compares row counts, not compressed bytes, and applies even to tiny
-partitions. Fresh/empty partitions and growth from any size are allowed, so
-full-day imports can restore a truncated partition. An empty `writeFromSelect`
-refuses against any nonempty partition. Other datasets, including spot
-partitions, are unaffected.
-If the existing partition file is unreadable, both write entrances refuse with
-the underlying DuckDB error and leave the file untouched; move the corrupt
-file aside before re-importing that date.
+**Replacing on purpose.** `import_flat_file` with `on_existing: "replace"` replaces
+the whole partition and logs what it removed. This is also how to take out a bad
+minute: import the day without it. `import_option_archive` does the same with
+`onExisting: "replace"`. Spot replacement needs Parquet storage. `option_chain`
+imports always replace their partition.
+
+**Shrink guard.** A replacement with fewer than half of the stored rows is refused
+(`QuotePartitionShrinkError`, `SpotPartitionShrinkError`) before anything changes.
+Exactly half is accepted. There is no option to override it. It is a guard against
+accidents, not proof that a day is complete. If the stored file is unreadable,
+writes fail and leave it untouched; move it aside before importing that date again.
+
+**One writer at a time.** Every write of a partition holds that partition's lock,
+from reading the stored rows to replacing the file, so two processes on one machine
+cannot lose each other's rows. `tools/sort-quote-parquet.mjs` and the archive import
+use the same lock. Locks live in a folder beside the market folder, `market.locks`,
+found through the market folder's real path. They are never inside it, because the
+market folder may be synced to other machines. Do not sync `market.locks`. A lock left by a
+process that no longer runs on this machine is taken over after 30 seconds. A lock
+left by another machine or container never is: writes to that partition then fail
+after 15 minutes with the lock's path, and its folder in `claims/` can be removed
+once no writer is running.
+
+Per-ticker `fetch_quotes` collects its accepted rows and writes them when they
+reach `PENDING_QUOTE_FLUSH_ROW_THRESHOLD = 32,768`, and at the end, including after
+a later provider request failed. A ticker is always collected whole. Repeated
+ticker arguments keep the last accepted batch.
+
+Versions before this one kept a lock only while publishing with provenance, in
+`market/.provenance/locks`. That folder is no longer read or written. An old and a new
+version do not see each other's locks, so stop every program that writes market data,
+including running MCP servers, before switching versions.
+
+DuckDB storage (without `TRADEBLOCKS_PARQUET=true`) keeps spot bars in a table with
+keyed `INSERT OR REPLACE`: it never deletes other minutes, but has no bar-size check.
 
 ## Quote-store read projections
 

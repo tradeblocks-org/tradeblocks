@@ -36,6 +36,10 @@ import {
   capturePartitionCommitReceipt,
 } from "../market/provenance/partition-commit-attempt.ts";
 import { canonicalJsonBytes } from "../market/provenance/canonical-json.ts";
+import {
+  DATA_WRITER_LOCK_WAIT_MS,
+  withPartitionLock,
+} from "../market/provenance/partition-lock.ts";
 export { resolveMarketDir } from "./market-datasets.ts";
 
 // ---------------------------------------------------------------------------
@@ -145,32 +149,143 @@ function escapeSqlLiteral(value: string): string {
   return value.replaceAll("'", "''");
 }
 
-const MIN_QUOTE_PARTITION_ROW_FRACTION = 0.5;
+/** How a whole-file import treats a partition that already holds rows. */
+export interface PartitionImportOptions {
+  /**
+   * Replace the stored partition with the imported rows and log what was
+   * removed. Off by default: stored minutes the import does not hold are kept.
+   */
+  replaceExisting?: boolean;
+}
 
-class QuotePartitionShrinkError extends Error {
-  constructor(partition: Record<string, string>, existing: number, candidate: number) {
-    super(
-      `Quote partition shrink refused: underlying=${partition.underlying}/date=${partition.date}; ` +
-        `existing=${existing}, candidate=${candidate}, threshold=${MIN_QUOTE_PARTITION_ROW_FRACTION}`,
-    );
-    this.name = "QuotePartitionShrinkError";
+/** Stored rows that a write kept because the new ones came from another source. */
+export interface KeptStoredData {
+  /** Contract, or ticker for spot bars. */
+  name: string;
+  storedMinutes: number;
+  incomingMinutes: number;
+  /** Stored minutes the new data does not hold. */
+  missingMinutes: number;
+  storedSource: string;
+  incomingSource: string;
+}
+
+const MAX_NAMED_KEPT = 10;
+
+/**
+ * A write left stored data in place: the new rows come from another source and
+ * do not cover every stored minute. Rows that were acceptable are already saved
+ * when this is thrown; `writtenRows` and `refusedRows` count the new rows.
+ */
+export class StoredDataKeptError extends Error {
+  readonly kept: readonly KeptStoredData[];
+  readonly writtenRows: number;
+  readonly refusedRows: number;
+
+  constructor(
+    partition: string,
+    kept: readonly KeptStoredData[],
+    writtenRows: number,
+    refusedRows: number,
+  ) {
+    const named = kept
+      .slice(0, MAX_NAMED_KEPT)
+      .map(
+        (k) =>
+          `${k.name} (stored ${k.storedMinutes} min from ${k.storedSource}, new ${k.incomingMinutes} ` +
+          `min from ${k.incomingSource}, ${k.missingMinutes} stored min not in the new data)`,
+      )
+      .join("; ");
+    const more = kept.length > MAX_NAMED_KEPT ? `; and ${kept.length - MAX_NAMED_KEPT} more` : "";
+    super(`Stored data kept, new data refused for ${partition}: ${named}${more}`);
+    this.name = "StoredDataKeptError";
+    this.kept = kept;
+    this.writtenRows = writtenRows;
+    this.refusedRows = refusedRows;
   }
 }
 
-async function assertQuotePartitionRowCount(
+const MAX_LISTED_REFUSALS = 20;
+
+/**
+ * Run one partition write of a longer run. When the store kept stored data
+ * instead of the new rows, note it and carry on, so the remaining days and
+ * tickers still get theirs. The caller must fail the run afterwards when
+ * `refusals` is not empty. Any other error is thrown at once.
+ *
+ * @returns new rows that were not written
+ */
+export async function noteRefusal(refusals: string[], write: () => Promise<void>): Promise<number> {
+  try {
+    await write();
+    return 0;
+  } catch (error) {
+    if (!(error instanceof StoredDataKeptError)) throw error;
+    console.warn(`[market-data] ${error.message}`);
+    refusals.push(error.message);
+    return error.refusedRows;
+  }
+}
+
+/** The noted refusals as one message of bounded length. */
+export function describeRefusals(refusals: readonly string[]): string {
+  const more = refusals.length - MAX_LISTED_REFUSALS;
+  return [
+    ...refusals.slice(0, MAX_LISTED_REFUSALS),
+    ...(more > 0 ? [`and ${more} more refused`] : []),
+  ].join("; ");
+}
+
+const MIN_PARTITION_ROW_FRACTION = 0.5;
+
+/** Datasets whose partitions may not silently lose most of their rows. */
+const SHRINK_GUARDED: Readonly<Record<string, { label: string; key: string }>> = {
+  option_quote_minutes: { label: "Quote", key: "underlying" },
+  spot: { label: "Spot", key: "ticker" },
+};
+
+class PartitionShrinkError extends Error {
+  constructor(
+    guard: { label: string; key: string },
+    partition: Record<string, string>,
+    existing: number,
+    candidate: number,
+  ) {
+    super(
+      `${guard.label} partition shrink refused: ${guard.key}=${partition[guard.key]}/date=${partition.date}; ` +
+        `existing=${existing}, candidate=${candidate}, threshold=${MIN_PARTITION_ROW_FRACTION}`,
+    );
+    this.name = `${guard.label}PartitionShrinkError`;
+  }
+}
+
+/** The market root a registered partition file belongs to. */
+function marketRootOf(targetPath: string, relativePath: string): string {
+  const target = path.resolve(targetPath);
+  const suffix = path.sep + relativePath.split("/").join(path.sep);
+  if (!target.endsWith(suffix)) {
+    throw new TypeError(
+      `Provenance target does not match the store-owned market path: ${JSON.stringify({ relativePath, observed: target })}`,
+    );
+  }
+  return target.slice(0, -suffix.length);
+}
+
+async function assertPartitionRowCount(
   conn: DuckDBConnection,
   targetPath: string,
   provenance: WriteParquetProvenanceOpts | undefined,
   candidate: number,
 ): Promise<void> {
-  // Canonical quote writes carry this dataset identity even outside a provenance attempt.
-  if (provenance?.dataset !== "option_quote_minutes" || !existsSync(targetPath)) return;
+  // Canonical writes carry their dataset identity even outside a provenance attempt.
+  const guard = provenance && SHRINK_GUARDED[provenance.dataset];
+  if (!guard || !existsSync(targetPath)) return;
   const reader = await conn.runAndReadAll(
     `SELECT COUNT(*) FROM read_parquet('${escapeSqlLiteral(targetPath)}', hive_partitioning=false)`,
   );
   const existing = Number(reader.getRows()[0][0]);
-  if (candidate < existing * MIN_QUOTE_PARTITION_ROW_FRACTION) {
-    throw new QuotePartitionShrinkError(provenance.partition, existing, candidate);
+  if (candidate < existing * MIN_PARTITION_ROW_FRACTION) {
+    throw new PartitionShrinkError(guard, provenance.partition, existing, candidate);
   }
 }
 
@@ -281,6 +396,10 @@ export function defaultStagingName(): string {
  * base-36 suffix — no user input. The suffix keeps two writes that start in the same
  * millisecond (e.g. two concurrent import_flat_file calls) from colliding on the name.
  *
+ * A registered partition (one with `provenance`) is written under its partition
+ * lock. A caller whose `selectQuery` reads the target must already hold that
+ * lock around its own read; the nested call here then runs directly.
+ *
  * @param conn - Active DuckDB connection
  * @param opts - Write options
  * @returns Object with rowCount of written rows
@@ -289,14 +408,29 @@ export async function writeParquetAtomic(
   conn: DuckDBConnection,
   opts: WriteParquetAtomicOpts,
 ): Promise<ParquetWriteResult> {
+  // Snapshot before the first await: callers may reuse and mutate their options.
+  const captured = { ...opts, provenance: captureWriteProvenance(opts.provenance) };
+  const { provenance } = captured;
+  if (!provenance) return writeParquetFile(conn, captured);
+  return withPartitionLock(
+    marketRootOf(captured.targetPath, provenance.relativePath),
+    { dataset: provenance.dataset, partition: provenance.partition },
+    () => writeParquetFile(conn, captured),
+    { lockWaitMs: DATA_WRITER_LOCK_WAIT_MS },
+  );
+}
+
+async function writeParquetFile(
+  conn: DuckDBConnection,
+  opts: WriteParquetAtomicOpts,
+): Promise<ParquetWriteResult> {
   const {
     targetPath,
     selectQuery,
     stagingName = defaultStagingName(),
     compression = "ZSTD",
-    provenance: callerProvenance,
+    provenance,
   } = opts;
-  const provenance = captureWriteProvenance(callerProvenance);
   const provenanceAttempt = activePartitionCommitAttempt();
   if (provenanceAttempt && !provenance) throw new UnmanifestedParquetWriteError(targetPath);
 
@@ -340,7 +474,7 @@ export async function writeParquetAtomic(
             await conn.runAndReadAll(`SELECT COUNT(*)::INTEGER AS cnt FROM "${stagingName}"`)
           ).getRows()[0][0],
         );
-    await assertQuotePartitionRowCount(conn, targetPath, provenance, rowCount);
+    await assertPartitionRowCount(conn, targetPath, provenance, rowCount);
     const logicalCoverage = inspected?.coverage;
     const quality = provenanceAttempt ? resolveQuality(rowCount, provenance!.quality) : undefined;
     const fingerprint = provenanceAttempt

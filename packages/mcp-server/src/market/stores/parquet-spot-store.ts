@@ -12,15 +12,51 @@
  */
 import { existsSync } from "fs";
 import * as path from "path";
-import { SpotStore } from "./spot-store.ts";
+import { SpotStore, type SpotWriteOptions } from "./spot-store.ts";
 import type { BarRow, CoverageReport } from "./types.ts";
 import { listXnysSessionPartitionValues } from "./coverage.ts";
-import { resolveMarketDir, writeSpotPartition } from "../../db/market-datasets.ts";
+import {
+  resolveMarketDir,
+  withMarketPartitionLock,
+  writeSpotPartition,
+} from "../../db/market-datasets.ts";
+import { escapeSqlLiteral, readParquetFilesSql } from "../../utils/quote-parquet-projection.ts";
+import { StoredDataKeptError, type PartitionImportOptions } from "../../db/parquet-writer.ts";
+
+const DAILY_BAR_MINUTES = 1440;
+
+/** Minute key of a stored bar; imported files may store seconds as well. */
+const MINUTE_SQL = `substr(CAST(time AS VARCHAR), 1, 5)`;
+
+/**
+ * Bar size in minutes: the smallest step between two bars. Null for fewer than
+ * two bars, where a daily bar and a lone minute bar look the same.
+ */
+export function inferBarMinutes(minutes: readonly string[]): number | null {
+  const sorted = [...new Set(minutes)]
+    .map((minute) => Number(minute.slice(0, 2)) * 60 + Number(minute.slice(3, 5)))
+    .sort((left, right) => left - right);
+  let step: number | null = null;
+  for (let i = 1; i < sorted.length; i++) {
+    const gap = sorted[i] - sorted[i - 1];
+    if (step === null || gap < step) step = gap;
+  }
+  return step;
+}
+
+function describeBarSize(minutes: number | null): string {
+  if (minutes === null) return "a single bar of unknown size";
+  return minutes === DAILY_BAR_MINUTES ? "daily bars" : `${minutes}-minute bars`;
+}
 
 export class ParquetSpotStore extends SpotStore {
-  async writeBars(ticker: string, date: string, bars: BarRow[]): Promise<void> {
+  async writeBars(
+    ticker: string,
+    date: string,
+    bars: BarRow[],
+    options: SpotWriteOptions = {},
+  ): Promise<void> {
     if (bars.length === 0) return;
-    const inputRowCount = bars.length;
 
     // Defense-in-depth write-side filter (per-bar).
     //
@@ -72,6 +108,9 @@ export class ParquetSpotStore extends SpotStore {
       return;
     }
     bars = cleanBars;
+    // A bar without a time is a daily bar; it is stored at 09:30.
+    const barMinutes =
+      options.barMinutes ?? (bars.some((b) => b.time == null) ? DAILY_BAR_MINUTES : undefined);
     const staging = `_spot_write_${Date.now()}_${Math.random().toString(36).slice(2)}`;
     await this.ctx.conn.run(
       `CREATE TEMP TABLE "${staging}" (
@@ -102,13 +141,7 @@ export class ParquetSpotStore extends SpotStore {
         `INSERT INTO "${staging}" VALUES ${placeholders}`,
         params as (string | number | boolean | null | bigint)[],
       );
-      await writeSpotPartition(this.ctx.conn, {
-        dataDir: this.ctx.dataDir,
-        ticker,
-        date,
-        selectQuery: `SELECT * FROM "${staging}"`,
-        quality: { inputRows: inputRowCount, droppedRows: dropped },
-      });
+      await this.mergeStaged(staging, ticker, date, bars.length, dropped, barMinutes);
     } finally {
       try {
         await this.ctx.conn.run(`DROP TABLE IF EXISTS "${staging}"`);
@@ -121,15 +154,155 @@ export class ParquetSpotStore extends SpotStore {
   async writeFromSelect(
     partition: { ticker: string; date: string },
     selectSql: string,
+    options: PartitionImportOptions = {},
   ): Promise<{ rowCount: number }> {
-    const { rowCount } = await writeSpotPartition(this.ctx.conn, {
-      dataDir: this.ctx.dataDir,
-      ticker: partition.ticker,
-      date: partition.date,
-      selectQuery: selectSql,
-      quality: { kind: "writer-input-complete" },
+    const { ticker, date } = partition;
+    const file = this.partitionFile(ticker, date);
+    return this.locked(ticker, date, async () => {
+      const exists = existsSync(file);
+      if (!exists || options.replaceExisting) {
+        const before = exists ? await this.storedMinutes(file) : null;
+        const { rowCount } = await writeSpotPartition(this.ctx.conn, {
+          dataDir: this.ctx.dataDir,
+          ticker,
+          date,
+          selectQuery: selectSql,
+          quality: { kind: "writer-input-complete" },
+        });
+        if (before) {
+          const kept = new Set(await this.storedMinutes(file));
+          const removed = before.filter((minute) => !kept.has(minute));
+          console.warn(
+            `ParquetSpotStore.writeFromSelect: replaced stored bars on request ` +
+              `(ticker=${ticker} date=${date}): ${before.length} stored minutes, now ${kept.size}; ` +
+              `${removed.length} removed${removed.length > 0 ? ` (${removed.slice(0, 10).join(", ")}${removed.length > 10 ? ", ..." : ""})` : ""}`,
+          );
+        }
+        return { rowCount };
+      }
+      const staging = `_spot_import_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      try {
+        await this.ctx.conn.run(`CREATE TEMP TABLE "${staging}" AS ${selectSql}`);
+        const reader = await this.ctx.conn.runAndReadAll(
+          `SELECT COUNT(*)::BIGINT FROM "${staging}"`,
+        );
+        const rows = Number(reader.getRows()[0][0]);
+        if (rows > 0) await this.mergeStaged(staging, ticker, date, rows, 0);
+        return { rowCount: rows };
+      } finally {
+        await this.dropTable(staging);
+      }
     });
-    return { rowCount };
+  }
+
+  private partitionFile(ticker: string, date: string): string {
+    return path.join(
+      resolveMarketDir(this.ctx.dataDir),
+      "spot",
+      `ticker=${ticker}`,
+      `date=${date}`,
+      "data.parquet",
+    );
+  }
+
+  private locked<T>(ticker: string, date: string, operation: () => Promise<T>): Promise<T> {
+    return withMarketPartitionLock(this.ctx.dataDir, "spot", { ticker, date }, operation);
+  }
+
+  private async distinctMinutes(from: string): Promise<string[]> {
+    const reader = await this.ctx.conn.runAndReadAll(
+      `SELECT DISTINCT ${MINUTE_SQL} AS minute FROM ${from} ORDER BY minute`,
+    );
+    return reader.getRows().map((row) => String(row[0]));
+  }
+
+  private storedMinutes(file: string): Promise<string[]> {
+    return this.distinctMinutes(readParquetFilesSql([file]));
+  }
+
+  private async dropTable(name: string): Promise<void> {
+    try {
+      await this.ctx.conn.run(`DROP TABLE IF EXISTS "${name}"`);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  /**
+   * Merge the staged bars into the stored day by minute.
+   *
+   * Bar sizes are never mixed: bars of another or unknown size are only taken
+   * when they cover every stored minute, which replaces the day. Otherwise the
+   * stored day stays and `StoredDataKeptError` is thrown.
+   */
+  private async mergeStaged(
+    staging: string,
+    ticker: string,
+    date: string,
+    stagedRows: number,
+    droppedRows: number,
+    barMinutes?: number,
+  ): Promise<void> {
+    const { conn, dataDir } = this.ctx;
+    const file = this.partitionFile(ticker, date);
+    await this.locked(ticker, date, async () => {
+      if (!existsSync(file)) {
+        await writeSpotPartition(conn, {
+          dataDir,
+          ticker,
+          date,
+          selectQuery: `SELECT * FROM "${staging}"`,
+          quality: { inputRows: stagedRows + droppedRows, droppedRows },
+        });
+        return;
+      }
+      const stored = await this.storedMinutes(file);
+      const incoming = await this.distinctMinutes(`"${staging}"`);
+      const arrived = new Set(incoming);
+      const missing = stored.filter((minute) => !arrived.has(minute));
+      const storedSize = inferBarMinutes(stored);
+      const incomingSize = barMinutes ?? inferBarMinutes(incoming);
+      if (missing.length > 0 && (storedSize === null || storedSize !== incomingSize)) {
+        throw new StoredDataKeptError(
+          `spot ticker=${ticker} date=${date}`,
+          [
+            {
+              name: ticker,
+              storedMinutes: stored.length,
+              incomingMinutes: incoming.length,
+              missingMinutes: missing.length,
+              storedSource: describeBarSize(storedSize),
+              incomingSource: describeBarSize(incomingSize),
+            },
+          ],
+          0,
+          stagedRows,
+        );
+      }
+      // The stored minutes to keep are known, so a plain filter does; a join per day would
+      // make a long re-import several times slower. A bar without a time is always kept.
+      const keep = missing.map((minute) => `'${escapeSqlLiteral(minute)}'`).join(", ");
+      const retained = `FROM ${readParquetFilesSql([file])}
+        WHERE ${MINUTE_SQL} IN (${keep}) OR time IS NULL`;
+      let retainedRows = 0;
+      if (missing.length > 0) {
+        const reader = await conn.runAndReadAll(`SELECT COUNT(*)::BIGINT ${retained}`);
+        retainedRows = Number(reader.getRows()[0][0]);
+      }
+      await writeSpotPartition(conn, {
+        dataDir,
+        ticker,
+        date,
+        // Stored files may lack a column the new rows have, or hold an extra one.
+        selectQuery:
+          retainedRows === 0
+            ? `SELECT * FROM "${staging}"`
+            : `SELECT * FROM (
+                SELECT * FROM "${staging}" UNION ALL BY NAME SELECT * ${retained}
+              ) ORDER BY time`,
+        quality: { inputRows: stagedRows + retainedRows + droppedRows, droppedRows },
+      });
+    });
   }
 
   async readBars(ticker: string, from: string, to: string, upperEt?: string): Promise<BarRow[]> {

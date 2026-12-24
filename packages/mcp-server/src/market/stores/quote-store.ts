@@ -24,6 +24,7 @@ import type {
   GreekColumn,
 } from "./types.ts";
 import { extractRoot } from "../tickers/resolver.ts";
+import type { PartitionImportOptions } from "../../db/parquet-writer.ts";
 
 export abstract class QuoteStore {
   protected readonly ctx: StoreContext;
@@ -45,6 +46,15 @@ export abstract class QuoteStore {
     return this.ctx.tickers;
   }
 
+  /**
+   * Merge quotes into one (underlying, date) partition by contract and minute.
+   *
+   * A new quote replaces the stored one for the same minute; stored minutes that
+   * did not arrive stay. A contract whose stored quotes come from another vendor
+   * or quote type is only replaced when the new quotes cover every stored
+   * minute. Otherwise it is left as it was and, once every other contract is
+   * saved, `StoredDataKeptError` is thrown.
+   */
   abstract writeQuotes(underlying: string, date: string, quotes: QuoteRow[]): Promise<void>;
 
   /**
@@ -53,11 +63,13 @@ export abstract class QuoteStore {
    * The SELECT must produce columns matching `market.option_quote_minutes`
    * (underlying, date, ticker, time, bid, ask, mid, last_updated_ns, source,
    *  delta, gamma, theta, vega, iv, greeks_source, greeks_revision).
-   * Single-partition semantics mirror `SpotStore.writeFromSelect`.
+   * Rows merge as in `writeQuotes` unless `replaceExisting` is set. `rowCount`
+   * is the number of selected rows written, not the size of the merged file.
    */
   abstract writeFromSelect(
     partition: { underlying: string; date: string },
     selectSql: string,
+    options?: PartitionImportOptions,
   ): Promise<{ rowCount: number }>;
 
   /**

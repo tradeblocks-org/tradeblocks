@@ -22,6 +22,7 @@ import type { DuckDBConnection } from "@duckdb/node-api";
 import * as fs from "fs/promises";
 import { normalizeTicker } from "./ticker.ts";
 import type { MarketStores, BarRow } from "../market/stores/index.ts";
+import { describeRefusals, noteRefusal } from "../db/parquet-writer.ts";
 
 // =============================================================================
 // Constants + types (kept local — duplicated in market-importer-api.ts so neither
@@ -334,6 +335,30 @@ export function parseDatabaseRowsToBars(
 // =============================================================================
 
 /**
+ * Write every day, also after one whose stored bars the store kept, then fail
+ * with the list of refused days.
+ */
+async function writeDays(
+  stores: MarketStores,
+  ticker: string,
+  byDate: Map<string, BarRow[]>,
+): Promise<number> {
+  const refusals: string[] = [];
+  let rowsWritten = 0;
+  for (const [date, dayBars] of byDate) {
+    const refused = await noteRefusal(refusals, () => stores.spot.writeBars(ticker, date, dayBars));
+    if (refused === 0) rowsWritten += dayBars.length;
+  }
+  if (refusals.length > 0) {
+    throw new Error(
+      `Import incomplete: ${refusals.length} of ${byDate.size} dates refused, ` +
+        `${rowsWritten} rows saved. ${describeRefusals(refusals)}`,
+    );
+  }
+  return rowsWritten;
+}
+
+/**
  * Import a CSV file by parsing it into BarRow[] and writing per-date
  * partitions through `stores.spot.writeBars`. Pure orchestration — does NOT
  * call `EnrichedStore.compute()`; the tool-handler layer composes enrichment
@@ -373,11 +398,7 @@ export async function importMarketCsvFile(
     };
   }
 
-  let rowsWritten = 0;
-  for (const [date, dayBars] of byDate) {
-    await stores.spot.writeBars(normalizedTicker, date, dayBars);
-    rowsWritten += dayBars.length;
-  }
+  const rowsWritten = await writeDays(stores, normalizedTicker, byDate);
 
   return {
     rowsWritten,
@@ -456,11 +477,7 @@ export async function importFromDatabase(
     };
   }
 
-  let rowsWritten = 0;
-  for (const [date, dayBars] of byDate) {
-    await stores.spot.writeBars(normalizedTicker, date, dayBars);
-    rowsWritten += dayBars.length;
-  }
+  const rowsWritten = await writeDays(stores, normalizedTicker, byDate);
 
   return {
     rowsWritten,

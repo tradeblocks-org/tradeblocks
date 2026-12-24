@@ -32,6 +32,7 @@ import { registerMarketImportTools } from "../../src/tools/market-imports.ts";
 import { closeConnection } from "../../src/test-exports.ts";
 import type { MarketStores } from "../../src/market/stores/index.ts";
 import type { BarRow } from "../../src/market/stores/types.ts";
+import { StoredDataKeptError } from "../../src/db/parquet-writer.ts";
 
 // ---------------------------------------------------------------------------
 // Tool capture harness
@@ -299,6 +300,51 @@ describe("tools/market-imports — auto-enrich composition", () => {
     // Verify the error message surfaces.
     const text = out.content.find((c) => c.type === "text") as { text?: string } | undefined;
     expect(text?.text ?? "").toMatch(/disk full/i);
+  });
+
+  it("a refused day does not stop later days; saved days are recomputed and the import fails", async () => {
+    const { stores, spotWriteBars, enrichedCompute } = makeMockStores();
+    const save = spotWriteBars.getMockImplementation()!;
+    spotWriteBars.mockImplementation(async (...args: unknown[]) => {
+      if (args[1] === "2025-01-03") {
+        throw new StoredDataKeptError(
+          "spot ticker=SPX date=2025-01-03",
+          [
+            {
+              name: "SPX",
+              storedMinutes: 390,
+              incomingMinutes: 1,
+              missingMinutes: 389,
+              storedSource: "1-minute bars",
+              incomingSource: "daily bars",
+            },
+          ],
+          0,
+          1,
+        );
+      }
+      return save(...args);
+    });
+    const days = ["2025-01-02", "2025-01-03", "2025-01-06"];
+    await fs.writeFile(
+      csvPath,
+      "date,time,open,high,low,close,volume\n" +
+        days.map((day) => `${day},09:30,4700,4705,4699,4702,1000\n`).join(""),
+    );
+    const { server, tools } = makeServer();
+    registerMarketImportTools(server as never, baseDir, stores);
+    const out = await tools.get("import_market_csv")!.handler({
+      file_path: csvPath,
+      ticker: "SPX",
+      column_mapping: COLUMN_MAPPING,
+      dry_run: false,
+      skip_enrichment: false,
+    });
+    expect(spotWriteBars.mock.calls.map((call) => call[1])).toEqual(days);
+    expect(enrichedCompute).toHaveBeenCalledWith("SPX", "2025-01-02", "2025-01-06");
+    expect(out.isError).toBe(true);
+    const text = out.content.find((c) => c.type === "text") as { text?: string } | undefined;
+    expect(text?.text ?? "").toMatch(/1 of 3 dates refused.*Imported 2 rows.*date=2025-01-03/s);
   });
 
   it("compute throws AFTER writeBars succeeds → handler returns isError:true (loud failure)", async () => {

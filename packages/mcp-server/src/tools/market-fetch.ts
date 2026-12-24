@@ -27,6 +27,7 @@ export function registerMarketFetchTools(
         "Uses the active market data provider (env MARKET_DATA_PROVIDER, default 'massive'; override per call via 'provider'). " +
         "Timespan selects granularity: '1d' = daily (default), '1m'/'5m'/'15m'/'1h' = intraday. " +
         "Writes to market.spot. Auto-runs per-ticker enrichment (RSI, ATR, EMA, etc.) after write — set skip_enrichment=true to disable. " +
+        "In Parquet mode a repeat fetch merges by minute and never removes stored bars; bars of another size (such as '1d' onto stored minute bars) are refused with status 'error' unless they cover every stored minute. " +
         "Capabilities: both Massive and ThetaData support bar fetching. Massive index bars available from 2023-02-14; ThetaData has no declared floor.",
       inputSchema: z.object({
         tickers: z.array(z.string()).min(1).describe("Ticker symbols (e.g., ['SPX','VIX'])"),
@@ -65,7 +66,8 @@ export function registerMarketFetchTools(
         const summary = dry_run
           ? `[DRY RUN] Would fetch bars for ${tickers.length} ticker(s)`
           : `${result.status}: wrote ${result.rowsWritten} bars for ${tickers.join(", ")}` +
-            (result.dateRange ? ` (${result.dateRange.from} \u2192 ${result.dateRange.to})` : "");
+            (result.dateRange ? ` (${result.dateRange.from} \u2192 ${result.dateRange.to})` : "") +
+            (result.status === "error" ? ` — ${result.error}` : "");
         return createToolOutput(summary, result);
       } finally {
         await downgradeToReadOnly(baseDir);
@@ -81,6 +83,7 @@ export function registerMarketFetchTools(
         "Fetch minute-level option quotes. Two modes — pass EITHER 'tickers' (specific OCC contracts, per-ticker provider calls) OR 'underlyings' (every contract under a symbol, provider bulk-by-root path — ThetaData only). " +
         "ThetaData MDDS bulk mode enumerates contracts, fetches concrete quote history in bounded batches, and reuses first-order greeks bands per expiration/day with concrete-greeks fallback for misses. " +
         "Writes to market.option_quote_minutes. The 'source' column tags Massive provider rows: 'nbbo' (real bid/ask via /v3/quotes when MASSIVE_DATA_TIER=quotes) or 'synth_close' (synthesized from /v2/aggs OHLCV close when the user's plan lacks /v3/quotes; bid=ask=close). ThetaData per-ticker rows are tagged 'nbbo'; ThetaData bulk rows are true NBBO and may persist source as NULL until the bulk row contract carries source. " +
+        "A repeat fetch merges by contract and minute and never removes stored minutes. A contract stored from another vendor or quote type is only replaced when the new quotes cover every stored minute; otherwise it is kept, the rest is saved, and the result is status 'error' naming it. " +
         "Massive falls back automatically on Developer/lower plans; ThetaData (both modes) returns true NBBO. " +
         "Returns status='unsupported' with a clear error only when the active provider lacks the requested mode (e.g., bulk-by-underlying on Massive). " +
         "Massive per-ticker results include requests[] with ticker/date, outcome (ok/empty/error), rows, pagesFetched and optional httpStatus/errorClass. Failed dates are discarded before caching; mixed outcomes return partial. NBBO-skipped weekends have no receipt. synth_close uses one paginated range fetch; a failed range marks all dates error, with shared range page counts.",
@@ -230,7 +233,7 @@ export function registerMarketFetchTools(
         "  spot_bars      → market.spot                 — partition {ticker, date}\n" +
         "  option_quotes  → market.option_quote_minutes — partition {underlying, date}\n" +
         "  option_chain   → market.option_chain         — partition {underlying, date}\n\n" +
-        "The SELECT must output the target store's canonical columns in order. Writes are single-partition: every row must belong to the named partition. Options always use Parquet partitions; spot bars follow the configured storage mode.",
+        "The SELECT must output the target store's canonical columns in order. Writes are single-partition: every row must belong to the named partition. Quotes and spot bars merge by minute into what is stored; on_existing='replace' replaces the partition and is the way to remove a bad minute. option_chain always replaces its partition. Options always use Parquet partitions; spot bars follow the configured storage mode.",
       inputSchema: z.object({
         file_path: z
           .string()
@@ -260,10 +263,16 @@ export function registerMarketFetchTools(
             date: z.string().describe("Partition date YYYY-MM-DD."),
           })
           .describe("Single-partition target. Keys depend on dataset_type."),
+        on_existing: z
+          .enum(["merge", "replace"])
+          .default("merge")
+          .describe(
+            "What to do with stored rows of this partition: 'merge' (default) keeps stored minutes the file does not hold; 'replace' removes them and logs what was removed. A replacement with fewer than half the stored rows is refused. Spot replacement needs Parquet storage.",
+          ),
         dry_run: z.boolean().default(false),
       }),
     },
-    async ({ file_path, dataset_type, select_sql, partition, dry_run }) => {
+    async ({ file_path, dataset_type, select_sql, partition, on_existing, dry_run }) => {
       await upgradeToReadWrite(baseDir);
       try {
         const result = await ingestor.ingestFlatFile({
@@ -271,6 +280,7 @@ export function registerMarketFetchTools(
           datasetType: dataset_type,
           selectSql: select_sql,
           partition,
+          replaceExisting: on_existing === "replace",
           dryRun: dry_run,
         });
         const summary =
@@ -296,7 +306,7 @@ export function registerMarketFetchTools(
         "Bulk-import 1-minute option quotes from a local Parquet archive (one file per trading day, e.g. a ThetaData dump) into market.option_chain and market.option_quote_minutes, filtered by date range, DTE range, calls/puts and a strike band. No provider is called.\n\n" +
         "Archive contract: Parquet files whose path contains the trading day as YYYY-MM-DD, with columns expiration (YYYY-MM-DD), strike (dollars), right (C/P or CALL/PUT), timestamp (TIMESTAMPTZ, or naive TIMESTAMP read as America/New_York), bid, ask, and optionally symbol (option root). " +
         "Per day it writes quotes, then chain, for partition (underlying, date), restores the quote partition if the chain write fails, and compares the written row counts with a count of the same SELECT; a day left half-written by an interrupted run is repaired with onExisting='replace'.\n\n" +
-        "Each write REPLACES the whole (underlying, date) partition. onExisting='skip' (default) leaves days that already hold option data untouched, so a narrower slice can never delete a broader one and repeated calls resume where the last stopped; use 'replace' only to deliberately rewrite days (e.g. to widen a selection or fix a mismatched day). " +
+        "onExisting='replace' REPLACES the whole (underlying, date) partition. onExisting='skip' (default) leaves days that already hold option data untouched, so a narrower slice can never delete a broader one and repeated calls resume where the last stopped; use 'replace' only to deliberately rewrite days (e.g. to widen a selection or fix a mismatched day). " +
         "Known XNYS closures (calendar 2022–2030) are never imported; outside that calendar only weekends are excluded, and imported out-of-calendar days are listed in days.unclassifiedDays. Start with dryRun=true for the plan and a size estimate; large ranges are processed maxDays at a time and the rest is listed as remaining.",
       inputSchema: z.object({
         path: z

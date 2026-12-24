@@ -23,6 +23,7 @@ import { createInterface } from "readline";
 import { createGunzip } from "zlib";
 import { resolve } from "path";
 import type { MarketStores, BarRow as MarketStoreBarRow } from "../market/stores/index.ts";
+import { describeRefusals, noteRefusal } from "../db/parquet-writer.ts";
 import { getFlatImportLogJson, upsertFlatImportLogJson } from "../db/json-adapters.ts";
 
 // ---------------------------------------------------------------------------
@@ -30,6 +31,9 @@ import { getFlatImportLogJson, upsertFlatImportLogJson } from "../db/json-adapte
 // ---------------------------------------------------------------------------
 
 const TMP_DIR = "/tmp/massive-flat";
+
+/** Start of a day's `error` when the store kept stored bars instead of the new ones. */
+const STORED_DATA_KEPT = "stored_data_kept";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -177,9 +181,18 @@ export function tradingDays(from: string, to: string): string[] {
  * contains hundreds of distinct option contracts). The store contract is
  * one writeBars call per (ticker, date) so we group first, then write
  * serially — DuckDB is single-writer (Pitfall 9).
+ *
+ * A ticker whose stored bars the store keeps is added to `refusals` and does
+ * not stop the others.
+ *
+ * @returns rows written
  */
-async function writeRowsThroughStore(stores: MarketStores, rows: ParsedBar[]): Promise<void> {
-  if (rows.length === 0) return;
+async function writeRowsThroughStore(
+  stores: MarketStores,
+  rows: ParsedBar[],
+  refusals: string[],
+): Promise<number> {
+  if (rows.length === 0) return 0;
 
   const byTickerDate = new Map<string, Map<string, MarketStoreBarRow[]>>();
   for (const r of rows) {
@@ -207,11 +220,42 @@ async function writeRowsThroughStore(stores: MarketStores, rows: ParsedBar[]): P
     });
   }
 
+  let refusedRows = 0;
   for (const [ticker, byDate] of byTickerDate) {
     for (const [date, bars] of byDate) {
-      await stores.spot.writeBars(ticker, date, bars);
+      refusedRows += await noteRefusal(refusals, () =>
+        stores.spot.writeBars(ticker, date, bars, { barMinutes: 1 }),
+      );
     }
   }
+  return rows.length - refusedRows;
+}
+
+/** One day's result, with the refused tickers as its error. */
+async function saveDay(
+  stores: MarketStores,
+  date: string,
+  rows: ParsedBar[],
+): Promise<ImportDayResult> {
+  const refusals: string[] = [];
+  const imported = await writeRowsThroughStore(stores, rows, refusals);
+  return {
+    date,
+    imported,
+    skipped: false,
+    ...(refusals.length > 0 ? { error: `${STORED_DATA_KEPT}: ${describeRefusals(refusals)}` } : {}),
+  };
+}
+
+/** Fail a finished run when the store refused some of its days. */
+function failOnRefusals(results: readonly ImportDayResult[], totalImported: number): void {
+  const refused = results.filter((day) => day.error?.startsWith(STORED_DATA_KEPT));
+  if (refused.length === 0) return;
+  throw new Error(
+    `Import incomplete: ${refused.length} of ${results.length} dates had refused data, ` +
+      `${totalImported} bars saved. ` +
+      describeRefusals(refused.map((day) => `${day.date}: ${day.error}`)),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +286,7 @@ export async function importFlatFileDay(
   // Skip-check via the spot store. For options the underlying itself rarely
   // has spot bars (those go through a separate index import), so we use
   // store coverage as a best-effort signal — duplicate ingest is idempotent
-  // at the store layer (writeBars overwrites the partition).
+  // at the store layer (writeBars merges by minute).
   if (assetClass === "index") {
     const cov = await stores.spot.getCoverage(underlying, dateStr, dateStr);
     if (cov.totalDates > 0) {
@@ -305,8 +349,7 @@ export async function importFlatFileDay(
     return { date: dateStr, imported: 0, skipped: false };
   }
 
-  await writeRowsThroughStore(stores, rows);
-  return { date: dateStr, imported: rows.length, skipped: false };
+  return saveDay(stores, dateStr, rows);
 }
 
 /**
@@ -444,9 +487,11 @@ export async function importFlatFiles(
         results.push({ date: p.date, imported: 0, skipped: false });
         continue;
       }
-      await writeRowsThroughStore(stores, p.rows);
-      results.push({ date: p.date, imported: p.rows.length, skipped: false });
-      totalImported += p.rows.length;
+      const day = await saveDay(stores, p.date, p.rows);
+      results.push(day);
+      totalImported += day.imported;
+      // A day with refused tickers is not done: leave it out of the log, so a rerun tries again.
+      if (day.error) continue;
       // Record successful import in JSON metadata log
       try {
         await upsertFlatImportLogJson(
@@ -467,6 +512,7 @@ export async function importFlatFiles(
   console.log(
     `  [importFlatFiles] done: ${totalImported} bars imported, ${totalSkipped} days skipped (${Math.round((Date.now() - t0) / 1000)}s)`,
   );
+  failOnRefusals(results, totalImported);
 
   return {
     totalImported,
@@ -640,14 +686,15 @@ export async function importIndexBars(
         results.push({ date: p.date, imported: 0, skipped: false });
         continue;
       }
-      await writeRowsThroughStore(stores, p.rows);
-      results.push({ date: p.date, imported: p.rows.length, skipped: false });
-      totalImported += p.rows.length;
+      const day = await saveDay(stores, p.date, p.rows);
+      results.push(day);
+      totalImported += day.imported;
     }
   }
   console.log(
     `  [importIndexBars] done: ${totalImported} bars imported, ${totalSkipped} days skipped (${Math.round((Date.now() - t0) / 1000)}s)`,
   );
+  failOnRefusals(results, totalImported);
 
   return {
     totalImported,

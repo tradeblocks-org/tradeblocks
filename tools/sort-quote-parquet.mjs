@@ -16,6 +16,8 @@
  *  - Already-sorted detection: skip files whose first two row groups have
  *    non-overlapping ticker ranges (idempotent).
  *  - Stale tmpfile cleanup at start (resume-safe).
+ *  - Each rewrite holds the partition's shared writer lock, so a download that
+ *    runs at the same time cannot lose rows.
  *
  * Data root resolution:
  *  - TRADEBLOCKS_DATA_ROOT env var if set (matches mcp-server convention)
@@ -32,6 +34,10 @@
 import { DuckDBInstance } from "@duckdb/node-api";
 import { readdirSync, statSync, renameSync, unlinkSync, existsSync } from "fs";
 import { resolve, basename, dirname } from "path";
+import {
+  DATA_WRITER_LOCK_WAIT_MS,
+  withPartitionLock,
+} from "../packages/mcp-server/src/market/provenance/partition-lock.ts";
 
 const ROOT = process.env.TRADEBLOCKS_DATA_ROOT
   ? resolve(process.env.TRADEBLOCKS_DATA_ROOT, "market", "option_quote_minutes")
@@ -140,7 +146,20 @@ async function checksumOf(conn, file) {
   return { count: Number(row[0]), sum: Number(row[1]) };
 }
 
+/** Sort one file under the lock every writer of that partition takes. */
 async function sortOne(conn, file, dryRun) {
+  if (dryRun) return sortFile(conn, file, dryRun);
+  const date = basename(dirname(file)).slice("date=".length);
+  const underlying = basename(dirname(dirname(file))).slice("underlying=".length);
+  return withPartitionLock(
+    resolve(ROOT, ".."),
+    { dataset: "option_quote_minutes", partition: { underlying, date } },
+    () => sortFile(conn, file, dryRun),
+    { lockWaitMs: DATA_WRITER_LOCK_WAIT_MS },
+  );
+}
+
+async function sortFile(conn, file, dryRun) {
   const tmp = file + TMP_SUFFIX;
   const stat = statSync(file);
 

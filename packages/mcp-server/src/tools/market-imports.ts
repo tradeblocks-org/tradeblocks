@@ -42,6 +42,7 @@ import {
   tickerSpotSpan,
   type RecomputedRange,
 } from "../utils/enrichment-recompute.ts";
+import { describeRefusals, noteRefusal } from "../db/parquet-writer.ts";
 
 /**
  * Group an array of BarRow values by their `date` field, preserving insertion
@@ -79,7 +80,11 @@ export interface ImportEnrichmentReport {
  * Loud failure: if compute() throws, the caller surfaces an error response
  * (so the user knows the spot write succeeded but the enrichment did not).
  *
- * @returns rows written plus the enrichment report (null when skip=true).
+ * A day whose stored bars the store keeps (`StoredDataKeptError`) does not stop
+ * the later days. Enrichment is recomputed for the days that were saved.
+ *
+ * @returns rows written, the enrichment report (null when skip=true or nothing
+ *          was saved) and the refused days.
  */
 async function writeBarsAndEnrich(
   stores: MarketStores,
@@ -88,46 +93,88 @@ async function writeBarsAndEnrich(
   minDate: string,
   maxDate: string,
   skip: boolean,
-): Promise<{ rowsWritten: number; enrichment: ImportEnrichmentReport | null }> {
+): Promise<{
+  rowsWritten: number;
+  enrichment: ImportEnrichmentReport | null;
+  refusals: string[];
+}> {
   const before = skip ? null : await snapshotDailyOhlc(stores, ticker, minDate, maxDate);
 
   let rowsWritten = 0;
+  const refusals: string[] = [];
+  const saved: string[] = [];
   for (const [date, dayBars] of byDate) {
-    await stores.spot.writeBars(ticker, date, dayBars);
+    const refused = await noteRefusal(refusals, () => stores.spot.writeBars(ticker, date, dayBars));
+    if (refused > 0) continue;
+    saved.push(date);
     rowsWritten += dayBars.length;
   }
-  if (!before) return { rowsWritten, enrichment: null };
+  if (!before || saved.length === 0) return { rowsWritten, enrichment: null, refusals };
+  saved.sort();
 
-  const after = await snapshotDailyOhlc(stores, ticker, minDate, maxDate);
-  const { changedDates, addedDates, removedDates } = diffDailyOhlc(before, after);
-  const affected = [...changedDates, ...addedDates, ...removedDates].sort();
+  try {
+    const after = await snapshotDailyOhlc(stores, ticker, minDate, maxDate);
+    const { changedDates, addedDates, removedDates } = diffDailyOhlc(before, after);
+    const affected = [...changedDates, ...addedDates, ...removedDates].sort();
 
-  let from = minDate;
-  let to = maxDate;
-  if (affected.length > 0) {
-    // Later sessions depend on the earliest affected one (prior close,
-    // rolling windows, recursive smoothing), so run through the latest
-    // stored session, not just the end of the imported span.
-    from = affected[0];
-    const span = await tickerSpotSpan(stores, ticker);
-    if (span && span.latest > to) to = span.latest;
+    let from = saved[0];
+    let to = saved[saved.length - 1];
+    if (affected.length > 0) {
+      // Later sessions depend on the earliest affected one (prior close,
+      // rolling windows, recursive smoothing), so run through the latest
+      // stored session, not just the end of the imported span.
+      from = affected[0];
+      const span = await tickerSpotSpan(stores, ticker);
+      if (span && span.latest > to) to = span.latest;
+    }
+    const { range, lookbackFrom, contextComputed } = await recomputeEnrichmentRange(
+      stores,
+      ticker,
+      from,
+      to,
+    );
+    return {
+      rowsWritten,
+      refusals,
+      enrichment: {
+        recomputed: [range],
+        lookbackFrom,
+        changedDates,
+        addedDates,
+        removedDates,
+        contextComputed,
+      },
+    };
+  } catch (error) {
+    if (refusals.length === 0) throw error;
+    throw new Error(
+      `${error instanceof Error ? error.message : String(error)}; also refused: ` +
+        describeRefusals(refusals),
+      { cause: error },
+    );
   }
-  const { range, lookbackFrom, contextComputed } = await recomputeEnrichmentRange(
-    stores,
-    ticker,
-    from,
-    to,
-  );
+}
+
+/** Result of an import run: an error naming the refused days when there are any. */
+function importOutput(
+  ticker: string,
+  dateCount: number,
+  dateRange: { from: string; to: string },
+  result: Awaited<ReturnType<typeof writeBarsAndEnrich>>,
+) {
+  const { rowsWritten, enrichment, refusals } = result;
+  const summary =
+    `Imported ${rowsWritten} rows for ${ticker} across ${dateCount - refusals.length} dates` +
+    (rowsWritten > 0 ? describeEnrichment(enrichment) : "");
+  const data = { ticker, rowsWritten, dateRange, enrichment, dryRun: false };
+  if (refusals.length === 0) return createToolOutput(summary, data);
   return {
-    rowsWritten,
-    enrichment: {
-      recomputed: [range],
-      lookbackFrom,
-      changedDates,
-      addedDates,
-      removedDates,
-      contextComputed,
-    },
+    ...createToolOutput(
+      `Import incomplete: ${refusals.length} of ${dateCount} dates refused. ${summary}. ` +
+        describeRefusals(refusals),
+      { ...data, refusals },
+    ),
+    isError: true,
   };
 }
 
@@ -244,7 +291,7 @@ export function registerMarketImportTools(
 
         // 2) Per-date writeBars (SpotStore is per-(ticker, date) partitioned),
         //    then recompute enrichment for every affected session.
-        const { rowsWritten, enrichment } = await writeBarsAndEnrich(
+        const result = await writeBarsAndEnrich(
           stores,
           normalizedTicker,
           byDate,
@@ -253,17 +300,7 @@ export function registerMarketImportTools(
           skip_enrichment,
         );
 
-        return createToolOutput(
-          `Imported ${rowsWritten} rows for ${normalizedTicker} across ${dates.length} dates` +
-            describeEnrichment(enrichment),
-          {
-            ticker: normalizedTicker,
-            rowsWritten,
-            dateRange: { from: minDate, to: maxDate },
-            enrichment,
-            dryRun: false,
-          },
-        );
+        return importOutput(normalizedTicker, dates.length, { from: minDate, to: maxDate }, result);
       } catch (error) {
         return {
           content: [
@@ -395,7 +432,7 @@ export function registerMarketImportTools(
           );
         }
 
-        const { rowsWritten, enrichment } = await writeBarsAndEnrich(
+        const result = await writeBarsAndEnrich(
           stores,
           normalizedTicker,
           byDate,
@@ -404,17 +441,7 @@ export function registerMarketImportTools(
           skip_enrichment,
         );
 
-        return createToolOutput(
-          `Imported ${rowsWritten} rows for ${normalizedTicker} across ${dates.length} dates` +
-            describeEnrichment(enrichment),
-          {
-            ticker: normalizedTicker,
-            rowsWritten,
-            dateRange: { from: minDate, to: maxDate },
-            enrichment,
-            dryRun: false,
-          },
-        );
+        return importOutput(normalizedTicker, dates.length, { from: minDate, to: maxDate }, result);
       } catch (error) {
         return {
           content: [

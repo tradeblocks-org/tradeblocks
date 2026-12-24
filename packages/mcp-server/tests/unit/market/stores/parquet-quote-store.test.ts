@@ -149,7 +149,7 @@ describe("ParquetQuoteStore partition updates", () => {
   const tickerA = "SPXW250107C05000000";
   const tickerB = "SPXW250107P05000000";
 
-  it("replaces incoming tickers and preserves every other ticker's rows and columns", async () => {
+  it("replaces the minutes that arrive and preserves every other minute and ticker", async () => {
     const fixture = await buildStoreFixture({ parquetMode: true });
     try {
       const store = new ParquetQuoteStore(fixture.ctx);
@@ -177,11 +177,11 @@ describe("ParquetQuoteStore partition updates", () => {
       const before = await fixture.ctx.conn.runAndReadAll(
         `SELECT * FROM market.option_quote_minutes WHERE ticker = '${tickerB}' ORDER BY time`,
       );
-      const replacement: QuoteRow = { ...rows[0], bid: 20, ask: 24, source: "synth_close" };
+      const replacement: QuoteRow = { ...rows[0], bid: 20, ask: 24 };
       const replacements = [replacement, { ...replacement, timestamp: `${date} 09:32` }];
       await store.writeQuotes("SPX", date, replacements);
       const readBack = await store.readQuotes([tickerA, tickerB], date, date);
-      expect(readBack.get(tickerA)).toEqual(replacements);
+      expect(readBack.get(tickerA)).toEqual([replacements[0], rows[1], replacements[1]]);
       expect(readBack.get(tickerB)).toEqual(rows.filter((row) => row.occ_ticker === tickerB));
       const after = await fixture.ctx.conn.runAndReadAll(
         `SELECT * FROM market.option_quote_minutes WHERE ticker = '${tickerB}' ORDER BY time`,
@@ -212,7 +212,9 @@ describe("ParquetQuoteStore partition updates", () => {
       const file = join(dir, "data.parquet");
       const before = readFileSync(file);
       for (const count of [3, 0]) {
-        await expect(store.writeFromSelect(partition, quoteSelect(count))).rejects.toMatchObject({
+        await expect(
+          store.writeFromSelect(partition, quoteSelect(count), { replaceExisting: true }),
+        ).rejects.toMatchObject({
           name: "QuotePartitionShrinkError",
           message: expect.stringMatching(
             new RegExp(
@@ -225,7 +227,9 @@ describe("ParquetQuoteStore partition updates", () => {
         expect((await store.readQuotes([tickerA], date, date)).get(tickerA)).toHaveLength(8);
       }
       // Exactly half is allowed, not mistaken for "less than half".
-      expect(await store.writeFromSelect(partition, quoteSelect(4))).toEqual({ rowCount: 4 });
+      expect(
+        await store.writeFromSelect(partition, quoteSelect(4), { replaceExisting: true }),
+      ).toEqual({ rowCount: 4 });
       expect((await store.readQuotes([tickerA], date, date)).get(tickerA)).toHaveLength(4);
     } finally {
       fixture.cleanup();
@@ -253,8 +257,17 @@ describe("ParquetQuoteStore partition updates", () => {
         store.writeFromSelect(
           { underlying: "SPX", date: tinyDate },
           quoteSelect(0).replaceAll(date, tinyDate),
+          { replaceExisting: true },
         ),
       ).rejects.toMatchObject({ name: "QuotePartitionShrinkError" });
+      // Without the option an empty import leaves the stored rows alone.
+      expect(
+        await store.writeFromSelect(
+          { underlying: "SPX", date: tinyDate },
+          quoteSelect(0).replaceAll(date, tinyDate),
+        ),
+      ).toEqual({ rowCount: 0 });
+      expect((await store.readQuotes([tickerA], tinyDate, tinyDate)).get(tickerA)).toHaveLength(1);
     } finally {
       fixture.cleanup();
     }
@@ -298,19 +311,19 @@ describe("ParquetQuoteStore partition updates", () => {
     }
   });
 
-  it("does not apply the quote shrink guard to spot partition publications", async () => {
+  it("applies the shrink guard to spot partition publications too", async () => {
     const fixture = await buildStoreFixture({ parquetMode: true });
     try {
-      for (const count of [8, 1]) {
-        expect(
-          await writeSpotPartition(fixture.ctx.conn, {
-            dataDir: fixture.ctx.dataDir,
-            ticker: "SPX",
-            date,
-            selectQuery: `SELECT '${date}' AS date, '09:30' AS time, i AS close FROM range(${count}) t(i)`,
-          }),
-        ).toMatchObject({ rowCount: count });
-      }
+      const write = (count: number) =>
+        writeSpotPartition(fixture.ctx.conn, {
+          dataDir: fixture.ctx.dataDir,
+          ticker: "SPX",
+          date,
+          selectQuery: `SELECT '${date}' AS date, '09:30' AS time, i AS close FROM range(${count}) t(i)`,
+        });
+      expect(await write(8)).toMatchObject({ rowCount: 8 });
+      await expect(write(1)).rejects.toMatchObject({ name: "SpotPartitionShrinkError" });
+      expect(await write(4)).toMatchObject({ rowCount: 4 });
     } finally {
       fixture.cleanup();
     }

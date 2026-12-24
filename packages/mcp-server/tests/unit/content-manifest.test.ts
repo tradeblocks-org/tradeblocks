@@ -38,6 +38,7 @@ describe("market-data content manifests", () => {
 
   afterEach(() => {
     rmSync(rootDir, { recursive: true, force: true });
+    rmSync(`${rootDir}.locks`, { recursive: true, force: true });
   });
 
   const registryInput = {

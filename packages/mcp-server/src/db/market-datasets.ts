@@ -6,7 +6,11 @@ import {
   writeParquetPartition,
   type ParquetWriteResult,
 } from "./parquet-writer.ts";
-import { MARKET_DATASETS } from "../market/provenance/dataset-registry.ts";
+import { MARKET_DATASETS, type MarketDatasetName } from "../market/provenance/dataset-registry.ts";
+import {
+  DATA_WRITER_LOCK_WAIT_MS,
+  withPartitionLock,
+} from "../market/provenance/partition-lock.ts";
 import { createMarketParquetViews } from "./market-views.ts";
 
 export type CanonicalSingleFileDataset = "daily" | "date_context";
@@ -119,6 +123,22 @@ export const DATASETS_V3: Record<string, DatasetDef> = {
 
 type BoundedProvenanceDatasetRegistry = typeof MARKET_DATASETS;
 const BOUNDED_PROVENANCE_DATASETS: BoundedProvenanceDatasetRegistry = MARKET_DATASETS;
+
+/**
+ * Hold one partition's lock across a read and the write that depends on it.
+ * The write helpers below take the same lock themselves, so a lone write needs
+ * no wrapper; nested inside this call they run directly.
+ */
+export function withMarketPartitionLock<T>(
+  dataDir: string,
+  dataset: MarketDatasetName,
+  partition: Record<string, string>,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return withPartitionLock(resolveMarketDir(dataDir), { dataset, partition }, operation, {
+    lockWaitMs: DATA_WRITER_LOCK_WAIT_MS,
+  });
+}
 
 function assertCanonicalPartitionDate(value: unknown, helper: string): asserts value is string {
   if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {

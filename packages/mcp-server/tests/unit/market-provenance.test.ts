@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -52,6 +53,7 @@ describe("market-data provenance foundation", () => {
 
   afterEach(() => {
     rmSync(rootDir, { recursive: true, force: true });
+    rmSync(`${rootDir}.locks`, { recursive: true, force: true });
     rmSync(externalDir, { recursive: true, force: true });
   });
 
@@ -604,9 +606,7 @@ describe("market-data provenance foundation", () => {
         }),
       );
       const lockRoot = join(
-        rootDir,
-        ".provenance",
-        "locks",
+        `${realpathSync(rootDir)}.locks`,
         identityDigest.slice(0, 2),
         identityDigest,
       );
@@ -986,7 +986,12 @@ describe("market-data provenance foundation", () => {
           ...identity,
         }),
       );
-      const claimsDir = join(rootDir, ".provenance", "locks", digest.slice(0, 2), digest, "claims");
+      const claimsDir = join(
+        `${realpathSync(rootDir)}.locks`,
+        digest.slice(0, 2),
+        digest,
+        "claims",
+      );
       mkdirSync(claimsDir, { recursive: true });
       const malformedToken = "10000000-0000-4000-8000-000000000000";
       const malformedPath = join(claimsDir, malformedToken);
