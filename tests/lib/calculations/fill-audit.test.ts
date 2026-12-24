@@ -169,3 +169,115 @@ describe("fill audit: exit at the close", () => {
     });
   });
 });
+
+describe("fill audit: leg ratios and mid-day missing quotes", () => {
+  const m = (time: string, bid: number, ask: number): FillAuditMinute => ({
+    time,
+    bid,
+    ask,
+    mid: (bid + ask) / 2,
+  });
+
+  it("weights leg quotes by legs[i].contracts / t.contracts for a 10/20/10 butterfly", () => {
+    const legsStr =
+      "10 Mar 15 5000 C BTO 50.00 | 20 Mar 15 5050 C STO 30.00 | 10 Mar 15 5100 C BTO 15.00";
+    const legs = parseFillAuditLegs(legsStr, "2024-03-14")!;
+    const tickers = legs.map((l) => fillAuditTicker("SPXW", l));
+    const entryMinutes = new Map<string, FillAuditMinute[]>([
+      [tickers[0], [m("10:00", 49.8, 50.2)]],
+      [tickers[1], [m("10:00", 29.8, 30.2)]],
+      [tickers[2], [m("10:00", 14.8, 15.2)]],
+    ]);
+    const exitMinutes = new Map<string, FillAuditMinute[]>([
+      [tickers[0], [m("14:00", 54.8, 55.2)]],
+      [tickers[1], [m("14:00", 34.8, 35.2)]],
+      [tickers[2], [m("14:00", 19.8, 20.2)]],
+    ]);
+    // Opening debit per lot = -50 + 2*30 - 15 = -5 ($-500/lot); exit at mid = +55 - 2*35 + 20 = +5 ($+500/lot); total P/L = 0
+    const r = auditFillTrade(
+      {
+        dateOpened: "2024-03-14",
+        timeOpened: "10:00:00",
+        dateClosed: "2024-03-15",
+        timeClosed: "14:00:00",
+        legs: legsStr,
+        pl: 0,
+        premium: -500,
+        commissions: 0,
+        plNetOfFees: true,
+        contracts: 10,
+        reasonForClose: "Profit Target",
+      },
+      ["random"],
+      legs,
+      {
+        tickers,
+        entryMinutes,
+        exitMinutes,
+        exitBar: null,
+        underlying: "SPX",
+        quotePartitions: ["SPX"],
+        tolerancePerShare: 0.05,
+        artifact: ARTIFACT,
+      },
+    );
+    expect(r.legsQuoted).toBe(true);
+    const findings = r.findings as Record<string, unknown>[];
+    const exitFinding = findings.find((f) => f.at === "exit")!;
+    expect(exitFinding).toMatchObject({
+      netCredit: 5,
+      naturalCredit: 4.2,
+      midCredit: 5,
+      bestCredit: 5.8,
+      creditMinusMid: 0,
+      outsideQuotes: false,
+    });
+  });
+
+  it("does not settle a same-day leg closed mid-day with no exit quote", () => {
+    const legsStr = "1 Mar 15 5050 C STO 30.00 | 1 Apr 19 5050 C BTO 50.00";
+    const legs = parseFillAuditLegs(legsStr, "2024-03-14")!;
+    const tickers = legs.map((l) => fillAuditTicker("SPXW", l));
+    const entryMinutes = new Map<string, FillAuditMinute[]>([
+      [tickers[0], [m("10:00", 29.8, 30.2)]],
+      [tickers[1], [m("10:00", 49.8, 50.2)]],
+    ]);
+    // Same-day short leg has NO quote at 13:00; only the longer-dated leg is quoted.
+    const exitMinutes = new Map<string, FillAuditMinute[]>([
+      [tickers[0], []],
+      [tickers[1], [m("13:00", 54.8, 55.2)]],
+    ]);
+    const r = auditFillTrade(
+      {
+        dateOpened: "2024-03-14",
+        timeOpened: "10:00:00",
+        dateClosed: "2024-03-15",
+        timeClosed: "13:00:00",
+        legs: legsStr,
+        pl: 500,
+        premium: -2000,
+        commissions: 0,
+        plNetOfFees: true,
+        contracts: 1,
+        reasonForClose: "Profit Target",
+      },
+      ["random"],
+      legs,
+      {
+        tickers,
+        entryMinutes,
+        exitMinutes,
+        exitBar: { open: 5060, high: 5062, low: 5058, close: 5060 },
+        underlying: "SPX",
+        quotePartitions: ["SPX", "SPX_TERM"],
+        tolerancePerShare: 0.05,
+        artifact: ARTIFACT,
+      },
+    );
+    expect(r).toMatchObject({
+      legsQuoted: false,
+      notQuoted: expect.stringMatching(/SPXW240315C05050000 exit/),
+    });
+    expect(r.settledAtExit).toBeUndefined();
+  });
+});

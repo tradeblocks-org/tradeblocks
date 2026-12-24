@@ -286,11 +286,11 @@ export function auditFillTrade(
     (tk, i) =>
       exitExact[i] ?? (atClose ? fillAuditQuoteAt(o.exitMinutes.get(tk) ?? [], exitT, true) : null),
   );
-  // Only a leg expiring on the exit day can settle: at an expiry exit, or when it has no quote at the exit minute.
+  // Only a leg expiring on the exit day can settle: at an expiry exit, or at the close when it has no quote.
   const settles = legs.map(
     (l, i) =>
       l.expiry === t.dateClosed &&
-      (EXPIRY_REASON.test(t.reasonForClose ?? "") || exitExact[i] === null),
+      (EXPIRY_REASON.test(t.reasonForClose ?? "") || (atClose && exitExact[i] === null)),
   );
   const missing: string[] = [];
   legs.forEach((_, i) => {
@@ -329,7 +329,8 @@ export function auditFillTrade(
   const fees = t.plNetOfFees ? t.commissions : 0;
   const net = r4((t.pl + fees) / t.contracts / 100 - t.premium / 100);
   const live = legs.map((_, i) => i).filter((i) => !settles[i]);
-  const sum = (f: (i: number) => number) => live.reduce((s, i) => s + f(i), 0);
+  const weight = (i: number) => legs[i].contracts / t.contracts;
+  const sum = (f: (i: number) => number) => live.reduce((s, i) => s + weight(i) * f(i), 0);
   const nat = sum(
     (i) => SIGN[legs[i].side] * (SIGN[legs[i].side] > 0 ? exit[i]!.bid : exit[i]!.ask),
   );
@@ -355,7 +356,7 @@ export function auditFillTrade(
     };
     if (bar) {
       // the settled leg's closing cash: a short is bought back at its value (credit - value), a long sold (+ value)
-      const sg = SIGN[s.side];
+      const sg = SIGN[s.side] * weight(settled[0]);
       const lo = Math.min(intrinsic(bar.low), intrinsic(bar.high));
       const hi = Math.max(intrinsic(bar.low), intrinsic(bar.high));
       credit = net - sg * intrinsic(bar.close);
@@ -373,7 +374,7 @@ export function auditFillTrade(
   fx.midCredit = r4(midc);
   fx.bestCredit = r4(best);
   if (credit !== null) {
-    const n = live.length;
+    const n = live.reduce((s, i) => s + weight(i), 0);
     fx.creditMinusMid = r4(credit - midc);
     fx.outsideQuotes = !(range[1] >= nat - tol * n && range[0] <= best + tol * n);
   }
