@@ -9,6 +9,7 @@ import { existsSync } from "fs";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { getConnection } from "../db/connection.ts";
+import { withWriteTurn } from "../db/write-turn.ts";
 import {
   syncBlockInternal,
   detectBlockChanges,
@@ -84,6 +85,10 @@ export function getBlocksDir(baseDir: string): string {
  * @returns Sync result with counts and any errors
  */
 export async function syncAllBlocks(baseDir: string): Promise<SyncResult> {
+  return withWriteTurn(() => syncAllBlocksInTurn(baseDir));
+}
+
+async function syncAllBlocksInTurn(baseDir: string): Promise<SyncResult> {
   const conn = await getConnection(baseDir);
   const blocksDir = getBlocksDir(baseDir);
   const results: BlockSyncResult[] = [];
@@ -134,6 +139,10 @@ export async function syncAllBlocks(baseDir: string): Promise<SyncResult> {
  * @returns Sync result for the block
  */
 export async function syncBlock(blockId: string, baseDir: string): Promise<BlockSyncResult> {
+  return withWriteTurn(() => syncBlockInTurn(blockId, baseDir));
+}
+
+async function syncBlockInTurn(blockId: string, baseDir: string): Promise<BlockSyncResult> {
   const conn = await getConnection(baseDir);
   const blocksDir = getBlocksDir(baseDir);
   const blockPath = path.join(blocksDir, blockId);
