@@ -92,7 +92,11 @@ How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks
   quote-mid greeks). Massive quotes are the last of the minute and keep the bar's
   mark, `(high + low) / 2` without bid/ask. `source: "nbbo"` is written for both
   providers, so quotes without other provenance, including ThetaData bulk downloads
-  and archive imports, also keep the bar's mark, with a note.
+  and archive imports, also keep the bar's mark, with a note. If you know that all such
+  quotes in your store were taken at the start of the minute, as in a ThetaData archive,
+  set `TRADEBLOCKS_UNKNOWN_QUOTE_TIMING=start` on the server: they then use the minute
+  bar's open, and a note says so. Do not set it if the store also holds Massive quotes.
+  Any other value is refused.
 - **Rate.** Greeks use the bundled SOFR rate of the trade's open date
   (`riskFreeRate`).
 - **Mids below the lower bound.** An in-the-money leg quoted below its European

@@ -970,6 +970,40 @@ describe("replay_trade integration", () => {
       expect(replay.pnlPath[0].underlyingPrice).toBe(BAR_MARK);
     });
 
+    describe("TRADEBLOCKS_UNKNOWN_QUOTE_TIMING", () => {
+      const KEY = "TRADEBLOCKS_UNKNOWN_QUOTE_TIMING";
+      const before = process.env[KEY];
+      afterEach(() => {
+        if (before === undefined) delete process.env[KEY];
+        else process.env[KEY] = before;
+      });
+
+      test("start: quotes without a provider use the minute bar's open and say so", async () => {
+        process.env[KEY] = "start";
+        await seedSpotAndQuotes({ source: "nbbo", greeks_source: "computed" });
+        const replay = await replaySpySpread();
+        expect(replay.pnlPath[0].underlyingPrice).toBe(469);
+        expect(replay.spotBasis).toBe("minute_open");
+        expect(replay.notes).toEqual([
+          expect.stringMatching(/start-of-minute because TRADEBLOCKS_UNKNOWN_QUOTE_TIMING is set/),
+        ]);
+      });
+
+      test("start: quotes known to be end-of-minute keep the bar's mark", async () => {
+        process.env[KEY] = "start";
+        await seedSpotAndQuotes({ source: "synth_close", greeks_source: "computed" });
+        const replay = await replaySpySpread();
+        expect(replay.pnlPath[0].underlyingPrice).toBe(BAR_MARK);
+        expect(replay).not.toHaveProperty("notes");
+      });
+
+      test("any other value is refused", async () => {
+        process.env[KEY] = "end";
+        await seedSpotAndQuotes({ source: "nbbo", greeks_source: "computed" });
+        await expect(replaySpySpread()).rejects.toThrow(/must be "start"/);
+      });
+    });
+
     test("a broken no-bid row on an in-the-money leg carries the last price and is reported", async () => {
       await seedOptionQuotes("SPY250117C00475000", "SPY", SPY_475C_BARS);
       const row = (time: string, bid: number, ask: number): QuoteRow => ({
