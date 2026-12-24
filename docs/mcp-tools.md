@@ -749,6 +749,7 @@ dataset fields. Time-of-day uses valid trade times independently of market cover
 | `paired_bootstrap_comparison` | Paired bootstrap intervals for two strategy runs                                                                                                                                                                                    |
 | `get_rule_calendar`           | Check entries against a stated entry rule: missing rule days, stated vs. actual DTE per year, entries outside the entry window                                                                                                      |
 | `get_sharpe_inference`        | PSR, DSR at N trials, expected max Sharpe, break-even N and MinTRL of marked daily returns (daily log) on fixed capital, or of the excess over a baseline block                                                                     |
+| `get_benchmark_alpha`         | CAPM alpha vs a beta-matched underlying + T-bill (DTB3) benchmark with Newey-West (HAC) errors                                                                                                                                      |
 
 ### Rule calendar
 
@@ -832,6 +833,26 @@ best of N tries?" for one strategy, or for its daily excess over a baseline
   `confidence` (default 0.95); 0 when N = 1 fails, capped at 10^9
   (`breakEvenTrialsCapped`). `minTrl`: sessions needed for PSR to reach
   `confidence`; null when the Sharpe is not positive.
+
+### Benchmark alpha
+
+`get_benchmark_alpha` tests whether a strategy beats the mix of its underlying
+and T-bills with the same beta, the premium any short-option seller earns.
+
+- Strategy series as in `get_sharpe_inference`: the block's marked daily
+  equity (daily-log P/L, one strategy per block, fixed capital, every session;
+  a block without a daily log or a missing session is refused). Underlying
+  return = RTH daily close / previous session close - 1 from the local market
+  store (`benchmark.ticker`; import its daily bars first). A session without a bar is refused with its date, never filled.
+- `riskFree: "DTB3"`: FRED 3-month T-bill rate, annual % / 100 / 252 per day,
+  the convention of `get_statistics`' Sharpe; `riskFreeResolution` counts days
+  that used a prior or out-of-table rate.
+- OLS of `strategy - rf` on `underlying - rf`: `beta`, `alpha` (daily), with
+  Newey-West standard errors (Bartlett, lag `hac.lags`, default
+  floor(4 (T/100)^(2/9)), no small-sample correction), two-sided `p` and
+  `alphaPositiveP`. `weights` = beta in the underlying, 1 - beta in T-bills;
+  `alpha` is the mean daily excess over that mix (`alphaAnnualized` x 252,
+  `alphaUsdPerDay` x amount).
 
 ### Paired comparison: days without a position
 
