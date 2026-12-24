@@ -35,6 +35,7 @@ import { copyFileSync, linkSync, renameSync, statSync, unlinkSync } from "fs";
 import * as path from "path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { getMarketStoresAuthority, type MarketStores } from "../stores/index.ts";
+import { ChainRefusedError } from "../stores/parquet-chain-store.ts";
 import {
   resolveCanonicalMarketPartitionDir,
   withMarketPartitionLock,
@@ -429,11 +430,19 @@ async function describeSource(
 
 // ---------------------------------------------------------------- orchestration
 
+interface WrittenDay {
+  chain: { rowCount: number };
+  quotes: { rowCount: number };
+  /** Set when the day was written but must still be reported. */
+  problem?: string;
+}
+
 /**
  * Write one day as a pair: quotes first (the write that can refuse), chain
  * second. A failed quote write publishes nothing; a failed chain write puts the
  * quote partition back as it was, so readers keep the previous complete day
- * (or, for a new day, nothing).
+ * (or, for a new day, nothing). A chain that was saved but reported, such as one
+ * that looks incomplete, is not a failed write: both files stay and `problem` says why.
  *
  * Both partitions stay locked from the snapshot to the restore. Without that,
  * a restore could put back a file another writer has added rows to meanwhile.
@@ -446,7 +455,7 @@ function writeDay(
   chainSql: string,
   quoteSql: string,
   replaceExisting: boolean,
-): Promise<{ chain: { rowCount: number }; quotes: { rowCount: number } }> {
+): Promise<WrittenDay> {
   return withMarketPartitionLock(dataDir, "option_quote_minutes", partition, () =>
     withMarketPartitionLock(dataDir, "option_chain", partition, () =>
       writeDayLocked(conn, stores, dataDir, partition, chainSql, quoteSql, replaceExisting),
@@ -462,7 +471,7 @@ async function writeDayLocked(
   chainSql: string,
   quoteSql: string,
   replaceExisting: boolean,
-): Promise<{ chain: { rowCount: number }; quotes: { rowCount: number } }> {
+): Promise<WrittenDay> {
   const files = partitionFiles(dataDir, partition.underlying, partition.date);
   const quoteBackup = snapshot(files.quote);
   let quotes: { rowCount: number };
@@ -478,6 +487,10 @@ async function writeDayLocked(
     return { chain, quotes };
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
+    if (err instanceof ChainRefusedError && err.saved) {
+      discard(quoteBackup);
+      return { chain: { rowCount: err.writtenRows }, quotes, problem: reason };
+    }
     try {
       restore(files.quote, quoteBackup);
     } catch (restoreErr) {
@@ -651,7 +664,7 @@ export async function importOptionArchive(
         continue;
       }
       const partition = { underlying, date: day };
-      const { chain, quotes } = await writeDay(
+      const { chain, quotes, problem } = await writeDay(
         conn,
         stores,
         dataDir,
@@ -669,7 +682,12 @@ export async function importOptionArchive(
       result.rowsWritten.quotes += quotes.rowCount;
       if (offDate > 0) result.days.offDateRows.push({ date: day, rows: offDate });
       if (unclassified.has(day)) result.days.unclassifiedDays.push(day);
-      if (written.chainRows === expected.chainRows && written.quoteRows === expected.quoteRows) {
+      if (problem !== undefined) {
+        result.days.errors.push({ date: day, error: problem });
+      } else if (
+        written.chainRows === expected.chainRows &&
+        written.quoteRows === expected.quoteRows
+      ) {
         result.days.ok.push(written);
       } else {
         result.days.mismatched.push({ date: day, expected, written });

@@ -15,7 +15,37 @@
  */
 import { existsSync, readdirSync } from "fs";
 import * as path from "path";
-import { isXnysSessionDate } from "../provenance/xnys-session-calendar.ts";
+import {
+  XNYS_SESSION_CALENDAR_SUPPORTED_FROM,
+  XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH,
+  isXnysSessionDate,
+} from "../provenance/xnys-session-calendar.ts";
+
+/**
+ * Whether `date` (YYYY-MM-DD) is known to have no trading: a weekend, or a
+ * full-day closure inside the bounded XNYS calendar. Weekdays outside that
+ * calendar cannot be judged and count as trading days.
+ */
+export function isKnownNonTradingDay(date: string): boolean {
+  const weekday = new Date(`${date}T12:00:00Z`).getUTCDay();
+  if (weekday === 0 || weekday === 6) return true;
+  if (
+    date < XNYS_SESSION_CALENDAR_SUPPORTED_FROM ||
+    date > XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH
+  ) {
+    return false;
+  }
+  return !isXnysSessionDate(date);
+}
+
+/** Whether `date` is certainly a trading day: a session of the bounded XNYS calendar. */
+export function isKnownTradingDay(date: string): boolean {
+  return (
+    date >= XNYS_SESSION_CALENDAR_SUPPORTED_FROM &&
+    date <= XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH &&
+    !isKnownNonTradingDay(date)
+  );
+}
 
 /**
  * Enumerate Hive-partition values present under `dir`. Each matching

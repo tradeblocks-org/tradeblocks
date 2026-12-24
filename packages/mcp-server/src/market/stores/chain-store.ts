@@ -15,14 +15,34 @@ export abstract class ChainStore {
     this.ctx = ctx;
   }
 
-  abstract writeChain(underlying: string, date: string, rows: ContractRow[]): Promise<void>;
+  /**
+   * Replace one session's chain with a complete new one.
+   *
+   * Exact copies of a contract are dropped. These are refused, and reported by
+   * throwing `ChainRefusedError` once everything acceptable is saved:
+   *   - a day without trading: nothing is written;
+   *   - a chain without any contract: nothing is written. Only a weekday outside the
+   *     exchange calendar, which may have been a holiday, returns 0 rows instead;
+   *   - a contract that arrives with different details: left out, its stored row stays;
+   *   - a chain with under half the distinct contracts stored for that day: the
+   *     stored chain stays.
+   * A chain with under half the distinct contracts of the previous stored session
+   * is saved, but still reported, because it is probably incomplete.
+   *
+   * `rowCount` is the number of rows in the file written.
+   */
+  abstract writeChain(
+    underlying: string,
+    date: string,
+    rows: ContractRow[],
+  ): Promise<{ rowCount: number }>;
 
   /**
    * Write chain rows for a single (underlying, date) partition from a user-supplied SELECT.
    *
    * The SELECT must produce columns matching `market.option_chain`
    * (underlying, date, ticker, contract_type, strike, expiration, dte, exercise_style).
-   * Single-partition semantics mirror `SpotStore.writeFromSelect`.
+   * The same rules as in `writeChain` apply.
    */
   abstract writeFromSelect(
     partition: { underlying: string; date: string },

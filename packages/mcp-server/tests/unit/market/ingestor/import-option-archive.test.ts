@@ -267,6 +267,23 @@ describe("import_option_archive", () => {
     expect(leftoverBackups("2026-01-16")).toEqual([]);
   });
 
+  it("keeps a day whose chain was saved but looks incomplete, and reports it", async () => {
+    await call({ from: "2026-01-16", to: "2026-01-16", dteMax: 7 }); // 12 contracts
+    const r = await call({ from: "2026-01-20", to: "2026-01-20", rights: "put" }); // 3 contracts
+    expect(r.status).toBe("partial");
+    expect(r.days.ok).toEqual([]);
+    expect(r.days.errors).toEqual([
+      {
+        date: "2026-01-20",
+        error: expect.stringMatching(/saved, but probably incomplete: 3 dist/),
+      },
+    ]);
+    expect(r.rowsWritten).toEqual({ chain: 3, quotes: 6 });
+    expect(await chainCount("2026-01-20")).toBe(3);
+    expect(await quoteCount("2026-01-20")).toBe(6);
+    expect(leftoverBackups("2026-01-20")).toEqual([]);
+  });
+
   it("a failed chain write on a new day leaves no quote partition behind", async () => {
     await call({ from: "2026-01-20", to: "2026-01-20" }); // another day, so the views exist
     jest.spyOn(stores.chain, "writeFromSelect").mockRejectedValueOnce(new Error("disk full"));

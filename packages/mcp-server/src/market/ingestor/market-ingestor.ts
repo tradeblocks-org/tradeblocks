@@ -1,4 +1,5 @@
 import type { MarketStores } from "../stores/index.ts";
+import { isKnownNonTradingDay, isKnownTradingDay } from "../stores/coverage.ts";
 import type { MarketDataProvider, BarRow, MinuteQuote } from "../../utils/market-provider.ts";
 import { getProvider } from "../../utils/market-provider.ts";
 import { MassiveProvider } from "../../utils/providers/massive.ts";
@@ -26,11 +27,6 @@ import {
 } from "../../utils/option-quote-greeks.ts";
 import { runCanonicalProvenanceRefresh } from "../provenance/refresh-completion.ts";
 import {
-  XNYS_SESSION_CALENDAR_SUPPORTED_FROM,
-  XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH,
-  isXnysSessionDate,
-} from "../provenance/xnys-session-calendar.ts";
-import {
   affectedSessions,
   recomputeDependents,
   snapshotStoredOhlc,
@@ -38,7 +34,7 @@ import {
   type RecomputedRange,
 } from "../../utils/enrichment-recompute.ts";
 import {
-  StoredDataKeptError,
+  PartitionRefusalError,
   describeRefusals,
   noteRefusal,
   type PartitionImportOptions,
@@ -148,6 +144,7 @@ function providerErrorMessage(error: unknown): string {
 }
 
 const STORED_DATA_KEPT = "stored_data_kept";
+const CHAIN_REFUSED = "chain_refused";
 
 const TIMESPAN_MINUTES: Readonly<Record<string, number>> = {
   "1m": 1,
@@ -157,28 +154,18 @@ const TIMESPAN_MINUTES: Readonly<Record<string, number>> = {
   "1d": 1440,
 };
 
-function withRefusals(result: IngestResult, refusals: readonly string[]): IngestResult {
+function withRefusals(
+  result: IngestResult,
+  refusals: readonly string[],
+  reason = STORED_DATA_KEPT,
+): IngestResult {
   if (refusals.length === 0) return result;
   return {
     ...result,
     status: "error",
     error: [result.error, describeRefusals(refusals)].filter(Boolean).join("; "),
-    details: { ...(result.details ?? {}), reason: STORED_DATA_KEPT, refusals: [...refusals] },
+    details: { ...(result.details ?? {}), reason, refusals: [...refusals] },
   };
-}
-
-/** Identify dates known to be full-day XNYS closures. */
-function isNonTradingDay(asOf: string): boolean {
-  const d = new Date(`${asOf}T12:00:00Z`);
-  const dow = d.getUTCDay();
-  if (dow === 0 || dow === 6) return true;
-  if (
-    asOf < XNYS_SESSION_CALENDAR_SUPPORTED_FROM ||
-    asOf > XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH
-  ) {
-    return false;
-  }
-  return !isXnysSessionDate(asOf);
 }
 
 function unsupportedProviderResult(
@@ -556,8 +543,8 @@ export class MarketIngestor {
     if (result.status !== "unsupported" && result.status !== "error") {
       return result;
     }
-    // Stored data that refused the new rows is a failure to report, not a cache hit.
-    if (result.details?.reason === STORED_DATA_KEPT) return result;
+    // New rows that were refused are a failure to report, not a cache hit.
+    if (result.details?.refusals) return result;
 
     try {
       const coverage =
@@ -1260,7 +1247,24 @@ export class MarketIngestor {
       return { status: "skipped", rowsWritten: 0, details: { reason: "dry_run" } };
     }
 
+    // Fetch the chain as of each trading date in [from, to]. A range normally spans
+    // weekends, so days without trading are left out and listed, not failed.
+    const allDates = this.enumerateDates(opts.from, opts.to);
+    const nonTradingDays = allDates.filter(isKnownNonTradingDay);
+    const dates = allDates.filter((date) => !isKnownNonTradingDay(date));
+    const listed = nonTradingDays.length > 0 ? { nonTradingDays } : undefined;
+    if (dates.length === 0 && nonTradingDays.length > 0) {
+      return {
+        status: "skipped",
+        rowsWritten: 0,
+        details: { reason: "non_trading_day", ...listed },
+      };
+    }
+
     let totalRows = 0;
+    const refusals: string[] = [];
+    // Weekdays outside the calendar without contracts: a holiday or missing data, not known which.
+    const unjudgedEmptyDays: string[] = [];
 
     for (const underlying of opts.underlyings) {
       const upperUnderlying = underlying.toUpperCase();
@@ -1271,9 +1275,7 @@ export class MarketIngestor {
         upperUnderlying,
         assetClass,
       );
-      if (unsupported) return unsupported;
-      // Enumerate trading dates in [from, to] and fetch the chain as-of each date.
-      const dates = this.enumerateDates(opts.from, opts.to);
+      if (unsupported) return withRefusals(unsupported, refusals, CHAIN_REFUSED);
       for (const date of dates) {
         let result: Awaited<ReturnType<NonNullable<MarketDataProvider["fetchContractList"]>>>;
         try {
@@ -1290,11 +1292,12 @@ export class MarketIngestor {
             error,
             assetClass,
           );
-          if (mapped) return mapped;
+          if (mapped) return withRefusals(mapped, refusals, CHAIN_REFUSED);
           throw error;
         }
 
-        if (result.contracts.length === 0) continue;
+        // An empty answer goes to the store too, which refuses it on a trading day.
+        if (result.contracts.length === 0 && !isKnownTradingDay(date)) unjudgedEmptyDays.push(date);
 
         // Map ContractReference → ContractRow (add underlying, date, compute dte).
         const rows = result.contracts.map((c) => ({
@@ -1308,16 +1311,33 @@ export class MarketIngestor {
           exercise_style: c.exercise_style,
         }));
 
-        await this.deps.stores.chain.writeChain(upperUnderlying, date, rows);
-        totalRows += rows.length;
+        await noteRefusal(
+          refusals,
+          async () => {
+            const written = await this.deps.stores.chain.writeChain(upperUnderlying, date, rows);
+            totalRows += written.rowCount;
+          },
+          (refusal) => {
+            totalRows += refusal.writtenRows;
+          },
+        );
       }
     }
 
-    return {
-      status: "ok",
-      rowsWritten: totalRows,
-      dateRange: { from: opts.from, to: opts.to },
+    const details = {
+      ...listed,
+      ...(unjudgedEmptyDays.length > 0 ? { emptyDays: [...new Set(unjudgedEmptyDays)] } : {}),
     };
+    return withRefusals(
+      {
+        status: "ok",
+        rowsWritten: totalRows,
+        dateRange: { from: opts.from, to: opts.to },
+        ...(Object.keys(details).length > 0 ? { details } : {}),
+      },
+      refusals,
+      CHAIN_REFUSED,
+    );
   }
 
   async ingestOpenInterest(opts: IngestOpenInterestOptions): Promise<IngestResult> {
@@ -1536,7 +1556,7 @@ export class MarketIngestor {
     } catch (err) {
       return {
         status: "error",
-        rowsWritten: err instanceof StoredDataKeptError ? err.writtenRows : 0,
+        rowsWritten: err instanceof PartitionRefusalError ? err.writtenRows : 0,
         error: err instanceof Error ? err.message : String(err),
       };
     }
@@ -1570,8 +1590,8 @@ export class MarketIngestor {
     // inconsistent — Saturday returns nothing (good), Sunday returns the
     // prior trading day's chain plus zero-priced quote rows (junk that
     // pollutes the parquet store). Refuse to write anything when the date
-    // isn't a US trading day. See isNonTradingDay() above for scope.
-    if (isNonTradingDay(opts.asOf)) {
+    // isn't a US trading day. See isKnownNonTradingDay() for scope.
+    if (isKnownNonTradingDay(opts.asOf)) {
       return {
         status: "skipped",
         perOperation: { spot: [], chain: [], quotes: [], openInterest: [], vixContext: null },
