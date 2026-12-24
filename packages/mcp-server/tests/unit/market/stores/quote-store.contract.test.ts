@@ -134,6 +134,7 @@ describe.each([
   });
 
   it("getCoverage on underlying with no rows returns empty report", async () => {
+    await store.writeQuotes("SPX", "2025-01-06", makeQuotes(SPX_CALL, "2025-01-06"));
     await refreshViews(fixture);
     const cov = await store.getCoverage("QQQ", "2025-01-01", "2025-01-31");
     expect(cov.earliest).toBeNull();

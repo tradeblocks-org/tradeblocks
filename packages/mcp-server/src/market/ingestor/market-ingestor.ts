@@ -1,5 +1,6 @@
 import type { MarketStores } from "../stores/index.ts";
 import { isKnownNonTradingDay, isKnownTradingDay } from "../stores/coverage.ts";
+import { NoMarketDataError } from "../stores/spot-store.ts";
 import type { MarketDataProvider, BarRow, MinuteQuote } from "../../utils/market-provider.ts";
 import { getProvider } from "../../utils/market-provider.ts";
 import { MassiveProvider } from "../../utils/providers/massive.ts";
@@ -653,7 +654,11 @@ export class MarketIngestor {
 
     const [contracts, underlyingBars] = await Promise.all([
       this.deps.stores.chain.readChain(underlying, date),
-      this.deps.stores.spot.readBars(underlying, date, date),
+      this.deps.stores.spot.readBars(underlying, date, date).catch((error: unknown) => {
+        // The first quote import into an empty folder has no prices to read yet.
+        if (error instanceof NoMarketDataError) return [];
+        throw error;
+      }),
     ]);
 
     const contractByTicker = new Map(

@@ -131,6 +131,8 @@ describe.each([
 
   it("writeBars with empty array is a no-op", async () => {
     await store.writeBars("SPX", "2025-01-06", []);
+    // Another ticker is stored: an empty data folder is an error, not "no rows".
+    await store.writeBars("QQQ", "2025-01-06", makeBars("QQQ", "2025-01-06"));
     await refreshViews(fixture);
     const read = await store.readBars("SPX", "2025-01-06", "2025-01-06");
     expect(read).toEqual([]);
@@ -169,6 +171,7 @@ describe.each([
   });
 
   it("getCoverage on ticker with no rows returns empty report", async () => {
+    await store.writeBars("SPX", "2025-01-06", makeBars("SPX", "2025-01-06"));
     await refreshViews(fixture);
     const cov = await store.getCoverage("QQQ", "2025-01-06", "2025-01-07");
     expect(cov.earliest).toBeNull();

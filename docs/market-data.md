@@ -595,6 +595,18 @@ including running MCP servers, before switching versions.
 DuckDB storage (without `TRADEBLOCKS_PARQUET=true`) keeps spot bars in a table with
 keyed `INSERT OR REPLACE`: it never deletes other minutes, but has no bar-size check.
 
+## Missing data and wrong folders
+
+`getCoverage` of the Parquet spot and quote stores lists the sessions of the requested
+range that have no file in `missingDates`. Closures, today and later dates, and dates
+outside the 2022-2030 calendar are not listed. A file that exists is not checked for
+completeness.
+
+A read that finds nothing fails with `NoMarketDataError` when the data folder does not
+exist or, in Parquet storage, holds no market data at all. That is almost always a wrong
+`TRADEBLOCKS_DATA_ROOT`. First imports are exempt. `run_sql` is not covered: its market
+tables are empty in that case.
+
 ## Quote-store read projections
 
 Quote-price-only consumers can skip Greek columns entirely. The exported

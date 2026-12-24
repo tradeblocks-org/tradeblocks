@@ -23,6 +23,7 @@ import { createInterface } from "readline";
 import { createGunzip } from "zlib";
 import { resolve } from "path";
 import type { MarketStores, BarRow as MarketStoreBarRow } from "../market/stores/index.ts";
+import { NoMarketDataError } from "../market/stores/spot-store.ts";
 import { describeRefusals, noteRefusal } from "../db/parquet-writer.ts";
 import { getFlatImportLogJson, upsertFlatImportLogJson } from "../db/json-adapters.ts";
 
@@ -231,6 +232,21 @@ async function writeRowsThroughStore(
   return rows.length - refusedRows;
 }
 
+/** Spot coverage; a first import into an empty folder simply has none. */
+async function storedCoverage(
+  stores: MarketStores,
+  ticker: string,
+  from: string,
+  to: string,
+): Promise<{ earliest: string | null; latest: string | null; totalDates: number }> {
+  try {
+    return await stores.spot.getCoverage(ticker, from, to);
+  } catch (error) {
+    if (error instanceof NoMarketDataError) return { earliest: null, latest: null, totalDates: 0 };
+    throw error;
+  }
+}
+
 /** One day's result, with the refused tickers as its error. */
 async function saveDay(
   stores: MarketStores,
@@ -288,7 +304,7 @@ export async function importFlatFileDay(
   // store coverage as a best-effort signal — duplicate ingest is idempotent
   // at the store layer (writeBars merges by minute).
   if (assetClass === "index") {
-    const cov = await stores.spot.getCoverage(underlying, dateStr, dateStr);
+    const cov = await storedCoverage(stores, underlying, dateStr, dateStr);
     if (cov.totalDates > 0) {
       return { date: dateStr, imported: 0, skipped: true };
     }
@@ -614,7 +630,7 @@ export async function importIndexBars(
   if (tickers.length > 0) {
     const perTickerDates = await Promise.all(
       tickers.map(async (ticker) => {
-        const cov = await stores.spot.getCoverage(ticker, from, to);
+        const cov = await storedCoverage(stores, ticker, from, to);
         if (cov.totalDates === 0 || !cov.earliest || !cov.latest) {
           return new Set<string>();
         }
