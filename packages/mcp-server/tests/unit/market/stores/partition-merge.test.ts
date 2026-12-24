@@ -281,12 +281,22 @@ describe("spot partitions", () => {
   });
 
   it("loses nothing when two writers meet on one day", async () => {
-    await store.writeBars("SPX", DATE, bars("SPX", 0, 2, 100));
-    await Promise.all([
-      store.writeBars("SPX", DATE, bars("SPX", 2, 50, 100)),
-      store.writeBars("SPX", DATE, bars("SPX", 52, 50, 100)),
-    ]);
-    expect(await read()).toHaveLength(102);
+    // Each writer has its own connection, like two processes. Two inserts with parameters that
+    // overlap on one DuckDB connection can fail ("Failed to execute prepared statement").
+    const otherInstance = await DuckDBInstance.create(":memory:");
+    const conn = await otherInstance.connect();
+    try {
+      const other = new ParquetSpotStore({ ...fixture.ctx, conn });
+      await store.writeBars("SPX", DATE, bars("SPX", 0, 2, 100));
+      await Promise.all([
+        store.writeBars("SPX", DATE, bars("SPX", 2, 50, 100)),
+        other.writeBars("SPX", DATE, bars("SPX", 52, 50, 100)),
+      ]);
+      expect(await read()).toHaveLength(102);
+    } finally {
+      conn.closeSync();
+      otherInstance.closeSync();
+    }
   });
 
   it("writes the first import into an empty data folder", async () => {
