@@ -141,6 +141,8 @@ export interface BatchExitResult {
   };
   /** Trades not evaluated: replay failed (D-15), or a leg the policy names is missing. */
   skippedTrades?: Array<{ tradeIndex: number; dateOpened: string; error: string }>;
+  /** Trades held on a day the market closed early: no trigger can fire after that close. */
+  earlyCloses?: Array<{ tradeIndex: number; dates: string[] }>;
   /**
    * Points the delta triggers skipped because a leg had no delta. A trade counted
    * here as "noTrigger" was not fully checked. Absent when nothing was skipped.

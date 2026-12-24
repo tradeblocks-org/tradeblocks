@@ -34,6 +34,12 @@ import {
   type GreeksConfig,
 } from "../utils/trade-replay.ts";
 import type { BarRow } from "../utils/market-provider.ts";
+import {
+  EARLY_CLOSE_TIME,
+  closedEarly,
+  earlyCloseNote,
+  quotesUntilClose,
+} from "../utils/early-close.ts";
 import { tradeClock } from "./shared/exit-input-gate.ts";
 import { getSofrRateByKey } from "@tradeblocks/lib";
 
@@ -374,7 +380,7 @@ export async function handleReplayTrade(
         { cause: error },
       );
     }
-    for (const [occ, rows] of result) quotesByOcc.set(occ, rows);
+    for (const [occ, rows] of result) quotesByOcc.set(occ, quotesUntilClose(rows));
   }
 
   // A leg without usable quotes empties the whole path (computeStrategyPnlPath
@@ -593,6 +599,12 @@ export async function handleReplayTrade(
     };
   }
 
+  // An entry or exit after an early close has no price of its own; the note names it.
+  const afterClose = (timestamp: string | undefined, date: string) => {
+    const time = timestamp?.slice(11, 16);
+    return time && timestamp!.startsWith(date) && time > EARLY_CLOSE_TIME ? time : undefined;
+  };
+
   // ----- Compute P&L path + MFE/MAE -----
   let fullPath = computeStrategyPnlPath(replayLegs, barsByLeg, greeksConfig);
 
@@ -602,12 +614,15 @@ export async function handleReplayTrade(
   // already run over the full range, so the first retained bar carries the
   // latest mark for every leg.
   if (tradeOpenTimestamp) {
+    const openDay = tradeOpenTimestamp.slice(0, 10);
     fullPath = fullPath.filter((p) => p.timestamp >= tradeOpenTimestamp!);
     if (fullPath.length === 0) {
       throw new Error(
         `Replay unavailable: no usable option quotes at or after entry ${tradeOpenTimestamp} ` +
           `for ${replayLegs.map((leg) => leg.occTicker).join(", ")} through ${close_date}. ` +
-          `Backfill the quotes with the data-pipeline tools.`,
+          (afterClose(tradeOpenTimestamp, openDay) && closedEarly(openDay)
+            ? earlyCloseNote(openDay, { entry: afterClose(tradeOpenTimestamp, openDay) })
+            : `Backfill the quotes with the data-pipeline tools.`),
       );
     }
   }
@@ -664,6 +679,20 @@ export async function handleReplayTrade(
     }
   }
 
+  // Early closes the trade was held on. The entry day counts even when the path
+  // starts later because the entry itself was after that day's close.
+  const heldDays = new Set(fullPath.map((point) => point.timestamp.slice(0, 10)));
+  if (tradeOpenTimestamp) heldDays.add(tradeOpenTimestamp.slice(0, 10));
+  const earlyCloses = [...heldDays].filter(closedEarly).sort();
+  for (const date of earlyCloses) {
+    notes.push(
+      earlyCloseNote(date, {
+        entry: afterClose(tradeOpenTimestamp, date),
+        exit: close_at === "trade" ? afterClose(tradeCloseTimestamp, date) : undefined,
+      }),
+    );
+  }
+
   const { format } = params;
   let pnlPath: typeof fullPath;
   if (format === "summary") {
@@ -710,6 +739,7 @@ export async function handleReplayTrade(
     greeksWarning,
     ...(greeksConfig ? { riskFreeRate: greeksConfig.riskFreeRate, spotBasis } : {}),
     ...(adjustedLegPoints > 0 ? { adjustedLegPoints } : {}),
+    ...(earlyCloses.length > 0 ? { earlyCloses } : {}),
     ...(notes.length > 0 ? { notes } : {}),
   };
 }
@@ -747,7 +777,8 @@ export function registerReplayTools(
         const summary =
           `Replayed ${result.legs.length}-leg strategy from ${params.open_date ?? "trade dates"} to ${params.close_date ?? "trade dates"}: ` +
           `$${result.totalPnl.toFixed(2)} P&L, MFE=$${result.mfe.toFixed(2)}, MAE=$${result.mae.toFixed(2)}, ` +
-          `${result.pnlPath.length} minute bars, greeks=${result.pnlPath[0]?.legGreeks ? "yes" : "no"}`;
+          `${result.pnlPath.length} minute bars, greeks=${result.pnlPath[0]?.legGreeks ? "yes" : "no"}` +
+          (result.earlyCloses ? `; closed early on ${result.earlyCloses.join(", ")}` : "");
 
         return createToolOutput(summary, result);
       } catch (error) {

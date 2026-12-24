@@ -14,6 +14,7 @@ import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import { handleReplayTrade } from "./replay.ts";
+import { earlyCloseNote } from "../utils/early-close.ts";
 import {
   calendarDate,
   checkAgainstPosition,
@@ -231,6 +232,8 @@ export type AnalyzeExitTriggersToolResult = ReturnType<typeof analyzeExitTrigger
   clockNote?: string;
   /** The replay's notes on its marks and greeks (see replay_trade). */
   replayNotes?: string[];
+  /** Days on which the market closed early: no trigger can fire after that close. */
+  earlyCloses?: string[];
 };
 
 // ---------------------------------------------------------------------------
@@ -371,6 +374,7 @@ export async function handleAnalyzeExitTriggers(
     ...analysisResult,
     ...(clockNote ? { clockNote } : {}),
     ...(replayResult.notes ? { replayNotes: replayResult.notes } : {}),
+    ...(replayResult.earlyCloses ? { earlyCloses: replayResult.earlyCloses } : {}),
   };
 }
 
@@ -524,6 +528,7 @@ export function registerExitAnalysisTools(
         // Each group's summary says what fired and what was not checked in that group.
         const parts = [result.overall.summary, ...(result.legGroups ?? []).map(groupText)];
         if (result.clockNote) parts.push(`Note: ${result.clockNote}`);
+        for (const date of result.earlyCloses ?? []) parts.push(`Note: ${earlyCloseNote(date)}`);
         const summary = parts.join(" ");
         return createToolOutput(summary, result);
       } catch (error) {

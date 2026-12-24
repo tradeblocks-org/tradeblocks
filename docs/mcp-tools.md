@@ -70,13 +70,26 @@ With these inputs omitted, both tools respond exactly as before.
 
 ## Trade Replay
 
-| Tool           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `replay_trade` | Replay trades with minute-level P&L path, MFE/MAE, and per-leg greeks. Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); backfill missing data explicitly with the data-pipeline tools. Quote sanity: opening-rotation quotes (before 09:32 ET) and quotes with a zero or missing bid or ask are dropped and the previous mark is carried forward, except no-bid quotes on a near-worthless leg (see below); the path starts at the trade's entry time (`time_opened`, or `open_time` in hypothetical mode) and, with `close_at: "trade"` (default), ends at the close time (`time_closed`, or `close_time` in hypothetical mode). Three output formats: `full`, `sampled` (default), `summary`. |
+| Tool           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `replay_trade` | Replay trades with minute-level P&L path, MFE/MAE, and per-leg greeks. Reads option-leg quotes via QuoteStore and underlying bars via SpotStore (cache only); backfill missing data explicitly with the data-pipeline tools. Quote sanity: opening-rotation quotes (before 09:32 ET) and quotes with a zero or missing bid or ask are dropped and the previous mark is carried forward, except no-bid quotes on a near-worthless leg (see below); the path starts at the trade's entry time (`time_opened`, or `open_time` in hypothetical mode) and, with `close_at: "trade"` (default), ends at the close time (`time_closed`, or `close_time` in hypothetical mode). On a day the market closed early, quotes after 13:00 ET are not used (see [Early closes](#early-closes)). Three output formats: `full`, `sampled` (default), `summary`. |
 
 For `replay_trade`'s computed model and units, see the
 [computed option-Greeks method](market-data.md#computed-option-greeks-method).
 Replay calculations are not themselves a stored quote's revision/provenance.
+
+#### Early closes
+
+Stored option quotes run to 16:00 ET on every session. On a day the market closed early,
+the rows after the close only repeat the last quote. `replay_trade`,
+`analyze_exit_triggers`, `decompose_greeks` and `batch_exit_analysis` therefore use such a
+day only up to 13:00 ET. An entry, exit or trigger after that has no price on that day.
+`earlyCloses` names the days, and `notes` (`replayNotes` in the exit tools) says what was
+asked for after the close. In a trade held over several days only the short day is cut.
+The calendar covers 2013 to 2030; a replay with a day outside it ends as an error.
+
+A leg that expires on a short day still counts its time to expiry to 16:00, so its last
+Greeks that day show about three hours of remaining time.
 
 How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks`,
 `get_greeks_attribution`, `batch_exit_analysis`) read marks and greeks:
