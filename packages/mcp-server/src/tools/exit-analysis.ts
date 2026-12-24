@@ -476,6 +476,7 @@ export async function handleDecomposeGreeks(
   //    pnlPath[i] → pnlPath[i+1]) so per-step consumers can place it in time.
   result.stepTimestamps = pnlPath.slice(1).map((p) => p.timestamp);
   if (replayResult.notes) result.replayNotes = replayResult.notes;
+  if (replayResult.earlyCloses) result.earlyCloses = replayResult.earlyCloses;
   if (replayResult.adjustedLegPoints) result.adjustedLegPoints = replayResult.adjustedLegPoints;
 
   // 8. Strip steps if format="summary"
@@ -562,8 +563,8 @@ export function registerExitAnalysisTools(
       try {
         const result = await handleDecomposeGreeks(params, baseDir, stores);
 
-        const summary = result.summary;
-        return createToolOutput(summary, result);
+        const early = (result.earlyCloses ?? []).map((date) => ` ${earlyCloseNote(date)}`);
+        return createToolOutput(result.summary + early.join(""), result);
       } catch (error) {
         return {
           content: [

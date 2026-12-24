@@ -10,6 +10,7 @@
 
 import { z } from "zod";
 import { getConnection } from "../db/connection.ts";
+import { EARLY_CLOSE_TIME } from "../utils/early-close.ts";
 import { handleDecomposeGreeks } from "./exit-analysis.ts";
 import type { FactorContribution } from "../utils/greeks-decomposition.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -38,6 +39,8 @@ export interface AttributionSummaryResult {
   gross_attribution_flow: number;
   attribution: AttributionEntry[];
   precision: "high" | "low";
+  /** Trades held on a day the market closed early; quotes after 13:00 ET are not used there. */
+  earlyCloses?: { tradeIndex: number; dates: string[] }[];
   hint?: string;
 }
 
@@ -64,6 +67,8 @@ export interface AttributionInstanceResult {
   gross_attribution_flow: number;
   steps: AttributionStepEntry[];
   attribution: AttributionEntry[];
+  /** Days in the trade on which the market closed early; quotes after 13:00 ET are not used. */
+  earlyCloses?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +249,7 @@ async function handleSummaryMode(
   let decomposed = 0;
   let skipped = 0;
   let adjustedTrades = 0;
+  const earlyCloses: { tradeIndex: number; dates: string[] }[] = [];
   let actualTotalPnl = 0;
   let markTotalPnl = 0;
 
@@ -277,6 +283,9 @@ async function handleSummaryMode(
             actualTotalPnl += trade.actualPl;
             markTotalPnl += result.totalPnlChange;
             if (result.adjustedLegPoints) adjustedTrades++;
+            if (result.earlyCloses) {
+              earlyCloses.push({ tradeIndex: trade.tradeIndex, dates: result.earlyCloses });
+            }
             decomposed++;
           })
           .catch(() => {
@@ -351,6 +360,9 @@ async function handleSummaryMode(
     gross_attribution_flow: Math.round(grossAttributionFlow * 100) / 100,
     attribution,
     precision,
+    ...(earlyCloses.length > 0
+      ? { earlyCloses: earlyCloses.sort((a, b) => a.tradeIndex - b.tradeIndex) }
+      : {}),
     ...(hints.length > 0 ? { hint: hints.join(" ") } : {}),
   };
 }
@@ -459,6 +471,7 @@ async function handleInstanceMode(
     gross_attribution_flow: Math.round(grossAttributionFlow * 100) / 100,
     steps: filteredSteps,
     attribution,
+    ...(result.earlyCloses ? { earlyCloses: result.earlyCloses } : {}),
   };
 }
 
@@ -515,8 +528,15 @@ export function registerGreeksAttributionTools(
         const summary = isSummary
           ? `Block "${params.block_id}" attribution (${(result as AttributionSummaryResult).trades_decomposed}/${(result as AttributionSummaryResult).trades_total} trades): ${(result as AttributionSummaryResult).attribution.map((a) => `${a.factor} ${a.pct_of_gross ?? a.pct}%`).join(", ")}, actual P&L ${(result as AttributionSummaryResult).total_pnl}, execution edge ${(result as AttributionSummaryResult).execution_edge}`
           : `Trade #${(result as AttributionInstanceResult).trade_index} attribution: ${(result as AttributionInstanceResult).attribution.map((a) => `${a.factor} ${a.pct_of_gross ?? a.pct}%`).join(", ")}, actual P&L ${(result as AttributionInstanceResult).total_pnl}, execution edge ${(result as AttributionInstanceResult).execution_edge}`;
+        const early = result.earlyCloses?.length
+          ? ` Quotes after an early close (${EARLY_CLOSE_TIME} ET) are not used: ${[
+              ...new Set(result.earlyCloses.flatMap((e) => (typeof e === "string" ? e : e.dates))),
+            ]
+              .sort()
+              .join(", ")}.`
+          : "";
 
-        return createToolOutput(summary, result);
+        return createToolOutput(summary + early, result);
       } catch (error) {
         return {
           content: [

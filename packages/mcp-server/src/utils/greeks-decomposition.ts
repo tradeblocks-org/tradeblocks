@@ -60,6 +60,8 @@ export interface GreeksDecompositionResult {
   stepTimestamps?: string[];
   /** The replay's notes on its marks and greeks (see replay_trade). */
   replayNotes?: string[];
+  /** Days in the replay on which the market closed early; quotes after 13:00 ET are not used. */
+  earlyCloses?: string[];
   /** Leg-minutes whose IV was solved at the lower bound (estimates). */
   adjustedLegPoints?: number;
 }

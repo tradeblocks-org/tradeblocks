@@ -3,8 +3,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "@jest/globals";
 import { handleReplayTrade } from "../../src/tools/replay.ts";
-import { handleAnalyzeExitTriggers } from "../../src/tools/exit-analysis.ts";
+import { handleAnalyzeExitTriggers, handleDecomposeGreeks } from "../../src/tools/exit-analysis.ts";
 import { handleBatchExitAnalysis } from "../../src/tools/batch-exit-analysis.ts";
+import { handleGetGreeksAttribution } from "../../src/tools/greeks-attribution.ts";
 import { createMarketStores, type MarketStores } from "../../src/market/stores/index.ts";
 import { closedEarly, quotesUntilClose } from "../../src/utils/early-close.ts";
 import { buildStoreFixture, type FixtureHandle } from "../fixtures/market-stores/build-fixture.ts";
@@ -147,8 +148,9 @@ describe("exit tools", () => {
     expect(nextDay.overall.firstToFire?.firedAt).toBe(`${MON} 15:45`);
   });
 
-  it("lists the trades of a batch that were held on such a day", async () => {
-    const { conn, dataDir } = fixture.ctx;
+  /** Two one-day trades in block `b`: trade 0 on a full day, trade 1 on the short day. */
+  async function seedTrades() {
+    const { conn } = fixture.ctx;
     await conn.run("CREATE SCHEMA IF NOT EXISTS trades");
     await conn.run(`CREATE TABLE trades.trade_data (
       block_id VARCHAR, date_opened DATE, time_opened VARCHAR, strategy VARCHAR, legs VARCHAR,
@@ -160,6 +162,60 @@ describe("exit tools", () => {
       (block_id, date_opened, time_opened, legs, premium, num_contracts, pl, date_closed, time_closed, ticker)
       VALUES ('b', '${WED}', '10:00:00', '${legText}', -2000, 1, 0, '${WED}', '15:00:00', 'SPX'),
              ('b', '${SHORT}', '10:00:00', '${legText}', -2000, 1, 0, '${SHORT}', '15:00:00', 'SPX')`);
+  }
+
+  it("names the day in the greeks tools", async () => {
+    // Greeks need an underlying price.
+    for (const date of [WED, SHORT]) {
+      await stores.spot.writeBars(
+        "SPX",
+        date,
+        minutes("09:30", "16:00").map((time) => ({
+          ticker: "SPX",
+          date,
+          time,
+          open: 6810,
+          high: 6810,
+          low: 6810,
+          close: 6810,
+        })),
+      );
+    }
+    await seedTrades();
+    const { conn, dataDir } = fixture.ctx;
+    const decompose = (trade_index: number) =>
+      handleDecomposeGreeks(
+        { block_id: "b", trade_index, multiplier: 100, format: "full" },
+        dataDir,
+        stores,
+        conn,
+      );
+    const short = await decompose(1);
+    expect(short.earlyCloses).toEqual([SHORT]);
+    expect(short.stepTimestamps?.at(-1)).toBe(`${SHORT} 13:00`);
+    expect(await decompose(0)).not.toHaveProperty("earlyCloses");
+
+    const attribute = (args: { mode: "summary" | "instance"; trade_index?: number }) =>
+      handleGetGreeksAttribution(
+        { block_id: "b", detailed: false, ...args },
+        dataDir,
+        stores,
+        conn,
+      );
+    const all = await attribute({ mode: "summary" });
+    expect(all).toMatchObject({
+      trades_decomposed: 2,
+      earlyCloses: [{ tradeIndex: 1, dates: [SHORT] }],
+    });
+    expect(await attribute({ mode: "instance", trade_index: 1 })).toMatchObject({
+      earlyCloses: [SHORT],
+    });
+    expect(await attribute({ mode: "instance", trade_index: 0 })).not.toHaveProperty("earlyCloses");
+  });
+
+  it("lists the trades of a batch that were held on such a day", async () => {
+    await seedTrades();
+    const { conn, dataDir } = fixture.ctx;
     const result = await handleBatchExitAnalysis(
       {
         block_id: "b",
