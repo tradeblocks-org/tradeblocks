@@ -865,7 +865,7 @@ and T-bills with the same beta, the premium any short-option seller earns.
   equity (daily-log P/L, one strategy per block, fixed capital, every session;
   a block without a daily log or a missing session is refused). Underlying
   return = RTH daily close / previous session close - 1 from the local market
-  store (`benchmark.ticker`; import its daily bars first). A session without a bar is refused with its date, never filled.
+  store (`benchmark.ticker`; import its daily bars first). A session without a bar is refused with its date, never filled. Underlying returns are price-only and ignore dividends and splits.
 - `riskFree: "DTB3"`: FRED 3-month T-bill rate, annual % / 100 / 252 per day,
   the convention of `get_statistics`' Sharpe; `riskFreeResolution` counts days
   that used a prior or out-of-table rate.
@@ -874,7 +874,8 @@ and T-bills with the same beta, the premium any short-option seller earns.
   floor(4 (T/100)^(2/9)), no small-sample correction), two-sided `p` and
   `alphaPositiveP`. `weights` = beta in the underlying, 1 - beta in T-bills;
   `alpha` is the mean daily excess over that mix (`alphaAnnualized` x 252,
-  `alphaUsdPerDay` x amount).
+  `alphaUsdPerDay` x amount). Because the backtest earns no interest on cash,
+  a zero-profit strategy shows negative alpha equal to the risk-free rate.
 
 ### Fill audit
 
