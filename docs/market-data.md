@@ -603,10 +603,11 @@ range that have no file in `missingDates`. Closures, today and later dates, and 
 outside the 2022-2030 calendar are not listed. A file that exists is not checked for
 completeness.
 
-A read that finds nothing fails with `NoMarketDataError` when the data folder does not
-exist or, in Parquet storage, holds no market data at all. That is almost always a wrong
-`TRADEBLOCKS_DATA_ROOT`. First imports are exempt. `run_sql` is not covered: its market
-tables are empty in that case.
+A quote read, or a spot read in Parquet storage, that finds nothing fails with
+`NoMarketDataError` when the data folder does not exist. In Parquet storage it also fails
+when the folder holds no market data at all. That is almost always a wrong
+`TRADEBLOCKS_DATA_ROOT`. First imports are exempt. Not covered: spot reads in
+DuckDB storage, and `run_sql`, whose market tables are empty in that case.
 
 ## Quote-store read projections
 

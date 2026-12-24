@@ -421,6 +421,28 @@ describe("MarketIngestor", () => {
     expect(await stores.spot.readBars("QQQ", DATE, DATE)).toHaveLength(390);
   });
 
+  it("names an earlier refusal when a bulk quote download breaks off on a later day", async () => {
+    const stores = createMarketStores(fixture.ctx);
+    // Another source is stored, so one new minute without Greeks is refused.
+    await stores.quote.writeQuotes("SPX", DATE, quotes(CALL, 0, 390, 10, THETA));
+    const base = provider({});
+    const ingestor = new MarketIngestor({
+      stores,
+      dataRoot: fixture.ctx.dataDir,
+      providerFactory: () => ({
+        ...base,
+        capabilities: () => ({ ...base.capabilities(), bulkByRoot: true }),
+        fetchBulkQuotes: async function* ({ date }) {
+          if (date !== DATE) throw new Error("stream broke off");
+          yield [{ ticker: CALL, timestamp: `${DATE} ${minuteAt(5)}`, bid: 20, ask: 21 }];
+        },
+      }),
+    });
+    await expect(
+      ingestor.ingestQuotes({ underlyings: ["SPX"], from: DATE, to: "2025-01-08" }),
+    ).rejects.toThrow(/stream broke off; refused before that: Stored data kept/);
+  });
+
   it("reports a daily fetch onto stored minute bars as an error", async () => {
     const stores = createMarketStores(fixture.ctx);
     await stores.spot.writeBars("SPX", DATE, bars("SPX", 0, 390, 100));

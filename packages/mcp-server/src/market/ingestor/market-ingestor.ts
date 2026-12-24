@@ -875,7 +875,9 @@ export class MarketIngestor {
           date,
           refusals,
           onProgress,
-        );
+        ).catch((error: unknown) => {
+          throw withEarlierRefusals(error, refusals);
+        });
         if (drain.rowsWritten > 0) {
           totalRows += drain.rowsWritten;
           if (!minDate || date < minDate) minDate = date;

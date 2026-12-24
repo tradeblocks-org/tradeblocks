@@ -6,8 +6,9 @@ empty list before. Weekends, full-day NYSE closures, today and later dates, and 
 outside the built-in 2022-2030 calendar are not listed. A listed session has no file; the
 check does not say whether a stored file is complete.
 
-Reading spot bars or minute quotes from a data folder that does not exist, or in Parquet
-storage from one that holds no market data at all, is now an error that names the folder.
+Reading minute quotes, or spot bars in Parquet storage, from a data folder that does not
+exist is now an error that names the folder. In Parquet storage the same goes for a folder
+that holds no market data at all. Spot reads in DuckDB storage do not have this check.
 It used to look like "no rows". A folder that holds other market data still answers "no
 rows", and a first import into an empty folder works as before. SQL queries (`run_sql`)
 do not have this check: on an empty folder their market tables are simply empty.
