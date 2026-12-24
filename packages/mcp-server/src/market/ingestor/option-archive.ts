@@ -587,7 +587,9 @@ export async function importOptionArchive(
       if (opts.strikePct !== undefined) {
         const spot = opens.get(day);
         const reference = spot ?? (await parityReference(conn, source, described.instant));
-        if (reference === null) {
+        // A NaN quote passes "bid > 0" in DuckDB (NaN sorts above every number), so parity can
+        // return NaN, e.g. on a day halted at the open; such a band would break the day's SQL.
+        if (reference === null || !Number.isFinite(reference)) {
           result.days.noReferencePrice.push(day);
           continue;
         }

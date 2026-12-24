@@ -79,6 +79,21 @@ async function writeNaiveDayFile(dir: string, day: string): Promise<void> {
     ) TO '${join(dir, `${day}.parquet`)}' (FORMAT PARQUET)`);
 }
 
+/** A day whose 09:35 quotes are all NaN (as SPXW 2020-03-16, halted at the open): parity gives NaN. */
+async function writeNanOpenDayFile(dir: string, day: string): Promise<void> {
+  const conn = getCurrentConnection();
+  mkdirSync(join(dir, "SPXW", day.slice(0, 4)), { recursive: true });
+  await conn.run(`
+    COPY (
+      SELECT 'SPXW' AS symbol, CAST(DATE '${day}' + INTERVAL 7 DAY AS VARCHAR) AS expiration,
+             CAST(k AS DOUBLE) AS strike, r AS "right",
+             CAST(TIMESTAMPTZ '${day} 09:35:00-05' + INTERVAL (m) MINUTE AS TIMESTAMPTZ) AS "timestamp",
+             CASE WHEN m = 0 THEN CAST('NaN' AS DOUBLE) ELSE 10.0 END AS bid,
+             CASE WHEN m = 0 THEN CAST('NaN' AS DOUBLE) ELSE 11.0 END AS ask
+      FROM (VALUES (5900), (6000), (6100)) k(k), (VALUES ('CALL'), ('PUT')) r(r), (VALUES (0), (1)) m(m)
+    ) TO '${join(dir, "SPXW", day.slice(0, 4), `${day}.parquet`)}' (FORMAT PARQUET)`);
+}
+
 describe("import_option_archive", () => {
   let dataDir: string;
   let archive: string;
@@ -228,6 +243,18 @@ describe("import_option_archive", () => {
     readdirSync(join(partitionFile("option_quote_minutes", day), "..")).filter((f) =>
       f.includes("import-backup"),
     );
+
+  it("a NaN parity reference lists the day under noReferencePrice and the next day still imports", async () => {
+    await writeNanOpenDayFile(archive, "2026-01-15");
+    const r = await call({ from: "2026-01-15", to: "2026-01-16", strikePct: 1 });
+    expect(r.days.errors).toEqual([]);
+    expect((r.days as unknown as { noReferencePrice: string[] }).noReferencePrice).toEqual([
+      "2026-01-15",
+    ]);
+    expect(r.days.ok.map((d) => d.date)).toEqual(["2026-01-16"]);
+    expect(r.strikeReference).toEqual([{ date: "2026-01-16", source: "parity", price: 6000 }]);
+    expect(await quoteCount("2026-01-15")).toBe(0);
+  });
 
   it("a replace the quote store refuses publishes nothing and keeps the previous day", async () => {
     await call({ from: "2026-01-16", to: "2026-01-16", dteMax: 7 }); // 12 contracts, 24 quotes
