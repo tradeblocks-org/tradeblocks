@@ -126,6 +126,7 @@ const EXISTING_TOOL_NAMES = [
   "analyze_slippage_trends",
   "analyze_structure_fit",
   "analyze_walk_forward_degradation",
+  "audit_fills",
   "batch_exit_analysis",
   "block_diff",
   "calculate_orb",

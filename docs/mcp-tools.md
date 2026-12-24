@@ -748,6 +748,7 @@ dataset fields. Time-of-day uses valid trade times independently of market cover
 | `what_if_scaling`             | Trade-derived sizing counterfactuals, not the shared-funds result of a native Option Omega Portfolio backtest. Confirm a surviving fixed allocation with that native backtest.                                                      |
 | `paired_bootstrap_comparison` | Paired bootstrap intervals for two strategy runs                                                                                                                                                                                    |
 | `get_rule_calendar`           | Check entries against a stated entry rule: missing rule days, stated vs. actual DTE per year, entries outside the entry window                                                                                                      |
+| `audit_fills`                 | Sample a strategy's Option Omega fills and compare each leg with the stored minute quotes at entry and exit; flag quote artifacts                                                                                                   |
 
 ### Rule calendar
 
@@ -801,6 +802,40 @@ first eligible listed expiry.
   expiry is on or before `recordEnd` still counts as missing; 0 DTE is never
   affected. Without `recordEnd` the report has no
   `unobservableRuleDays`.
+
+### Fill audit
+
+`audit_fills` checks a sample of one strategy's Option Omega fills against the
+minute quotes in the local store (`option_quote_minutes`), leg by leg.
+
+- Input: `blockId`, `strategy` (needed when the block holds several),
+  `underlying`, `quotePartitions` (stored partitions to read, e.g. a same-day
+  and a term partition; default the underlying), optional `roots`, and the
+  sample rule `seed`, `random`, `worstDays`, `bestDays`, plus
+  `tolerancePerShare` and `artifact {widthOverMid, midJump}`.
+- Sample: closed trades whose open and close dates lie inside the quote range
+  (first to last quote date of the partitions); `random` trades by FNV-1a
+  32-bit of `"<seed>:<dateOpened> <timeOpened>"`, plus every trade of the
+  `worstDays` / `bestDays` closing days with the lowest / highest summed P/L.
+  `drawnAs` lists every way a trade was drawn. Trades outside the range are
+  counted in `notCheckedShare`, never sampled.
+- Reads only the sampled trades' leg tickers on their entry and exit dates,
+  one partition file at a time (no join over the store).
+- Entry: each leg's fill vs bid, ask and mid at the entry minute. Exit: the
+  trade log has no per-leg exit price, so the exit is the net credit per
+  contract rebuilt from P/L, premium, commissions and contracts
+  (`exitPriceSource: "net"`), against the natural, mid and best credit of the
+  legs' quotes. An exit at or after 16:00 uses the last quoted minute at or
+  before it (`quoteMinute`).
+- Exit at expiry: only a leg expiring on the exit day settles
+  (`settledAtExit {leg, expiry, value, source}`, value = intrinsic from the
+  underlying's minute bar at the exit minute, null without a bar); only the
+  other legs' sale is compared, over the bar's low-high.
+- `artifacts` per trade: a leg quote at a fill minute whose width exceeds
+  `widthOverMid` of its own mid, whose mid moved more than `midJump` against
+  the previous quoted minute, or whose bid/ask is zero or crossed.
+- No quotes for the partitions: `quoteRange: null`, an empty sample and
+  `notRunReason`, never a pass.
 
 ### Paired comparison: days without a position
 
