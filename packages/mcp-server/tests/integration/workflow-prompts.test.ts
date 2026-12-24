@@ -155,6 +155,7 @@ const EXISTING_TOOL_NAMES = [
   "get_position_sizing",
   "get_reporting_log_stats",
   "get_rule_calendar",
+  "get_sharpe_inference",
   "get_statistics",
   "get_strategy_comparison",
   "get_strategy_profile",

@@ -769,6 +769,7 @@ dataset fields. Time-of-day uses valid trade times independently of market cover
 | `what_if_scaling`             | Trade-derived sizing counterfactuals, not the shared-funds result of a native Option Omega Portfolio backtest. Confirm a surviving fixed allocation with that native backtest.                                                      |
 | `paired_bootstrap_comparison` | Paired bootstrap intervals for two strategy runs                                                                                                                                                                                    |
 | `get_rule_calendar`           | Check entries against a stated entry rule: missing rule days, stated vs. actual DTE per year, entries outside the entry window                                                                                                      |
+| `get_sharpe_inference`        | PSR, DSR at N trials, expected max Sharpe, break-even N and MinTRL of marked daily returns (daily log) on fixed capital, or of the excess over a baseline block                                                                     |
 
 ### Rule calendar
 
@@ -822,6 +823,36 @@ first eligible listed expiry.
   expiry is on or before `recordEnd` still counts as missing; 0 DTE is never
   affected. Without `recordEnd` the report has no
   `unobservableRuleDays`.
+
+### Sharpe inference
+
+`get_sharpe_inference` answers "is this Sharpe more than luck, and more than the
+best of N tries?" for one strategy, or for its daily excess over a baseline
+(`baseline: {blockId, strategy}`, e.g. the naive version of the same trade).
+
+- Series: the block's marked daily equity, the `P/L` column of its daily log
+  (Option Omega daily log, imported with `import_csv` `dailyLogPath`). One
+  block per strategy: a block with more than one strategy, or without a daily
+  log, is refused. Trade P&L spread over the days held is not used: for a
+  trade held for weeks it smooths the series, and PSR and DSR overstate.
+- Grid: every NYSE session in the window (`grid: "xnys"`, the only value). A
+  session without a daily-log row, or a row without P/L, is refused with its
+  date, never filled. Window = `coverage` (`from`/`through`, e.g. the backtest
+  range), else the daily log's first to last date (with a baseline, the
+  overlap of both). Daily return = P/L / `capitalBasis.amount`
+  (`mode: "fixed"`); the excess is the difference of the two blocks' daily
+  returns, session by session.
+- Every Sharpe figure is **daily**, never annualized: `sharpe`, the benchmark
+  Sharpe `expectedMaxSharpe[N]` (SR0) and the trial-Sharpe variance
+  `trialSharpeVariance` (default 1/T; pass a grid's cross-sectional variance of
+  daily Sharpes when you have it). Mixing an annualized SR0 with a daily Sharpe
+  is the usual DSR unit error.
+- `psr`: PSR against 0 with the series' skewness and kurtosis (not excess).
+  `dsr[N]`: PSR against SR0(N) for each N of `trials` (default 1, 10, 100,
+  1000); SR0(1) = 0. `breakEvenTrials`: the largest N whose DSR still exceeds
+  `confidence` (default 0.95); 0 when N = 1 fails, capped at 10^9
+  (`breakEvenTrialsCapped`). `minTrl`: sessions needed for PSR to reach
+  `confidence`; null when the Sharpe is not positive.
 
 ### Paired comparison: days without a position
 
