@@ -304,7 +304,9 @@ counts with a count of the same SELECT. On a failed write the day is restored: i
 quote write is refused (for example by the quote store's shrink guard) nothing
 is written, and if the chain write fails the quote partition is restored to its
 previous state (removed for a new day); either way the day is reported in
-`days.errors` and readers keep the previous complete day. Quotes and chain are two
+`days.errors` and readers keep the previous complete day. A chain that was saved but looks
+incomplete, or that arrived with conflicting contracts, is also listed in `days.errors`;
+that day **was** written, and its rows count in `rowsWritten`. Quotes and chain are two
 separate file renames, so a reader can briefly see the new quotes with the old chain,
 and a process killed between them leaves a half-written day that `skip` reports as
 present; run `onExisting: "replace"` over such a day to repair it. A write replaces the **whole**

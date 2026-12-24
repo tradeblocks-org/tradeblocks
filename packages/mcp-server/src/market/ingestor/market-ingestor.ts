@@ -155,6 +155,15 @@ const TIMESPAN_MINUTES: Readonly<Record<string, number>> = {
   "1d": 1440,
 };
 
+/** A later failure must not hide what was refused before it in the same run. */
+function withEarlierRefusals(error: unknown, refusals: readonly string[]): unknown {
+  if (refusals.length === 0) return error;
+  return new Error(
+    `${providerErrorMessage(error)}; refused before that: ${describeRefusals(refusals)}`,
+    { cause: error },
+  );
+}
+
 function withRefusals(
   result: IngestResult,
   refusals: readonly string[],
@@ -353,7 +362,7 @@ export class MarketIngestor {
           assetClass,
         );
         if (mapped) return withRefusals(mapped, refusals);
-        throw error;
+        throw withEarlierRefusals(error, refusals);
       }
 
       if (bars.length === 0) continue;
@@ -779,7 +788,7 @@ export class MarketIngestor {
           }
         } catch (error) {
           const mapped = this.mapProviderFailure(provider, "quotes", ticker, error, "option");
-          if (!mapped) throw error;
+          if (!mapped) throw withEarlierRefusals(error, refusals);
           stopped = mapped;
           break;
         }
@@ -1298,7 +1307,7 @@ export class MarketIngestor {
             assetClass,
           );
           if (mapped) return withRefusals(mapped, refusals, CHAIN_REFUSED);
-          throw error;
+          throw withEarlierRefusals(error, refusals);
         }
 
         // An empty answer goes to the store too, which refuses it on a trading day.

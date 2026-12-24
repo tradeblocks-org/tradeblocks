@@ -555,7 +555,8 @@ stored one, from `fetch_chain`, `refresh_market_data` and both import tools. Rul
   lists them in `details.nonTradingDays`; an import for one fails.
 - An answer without any contract on a trading day is reported and changes nothing. Weekdays
   before 2022 may have been holidays, so `fetch_chain` lists those in `details.emptyDays`.
-- A chain with under half the _distinct_ contracts stored for that day is refused.
+- A chain with under half the _distinct_ contracts stored for that day is refused. To store
+  a smaller one on purpose, move the stored file aside first.
 - If the stored file is damaged, nothing is written; move the named file aside and fetch the
   day again.
 - A chain with under half the distinct contracts of the previous stored session is saved,

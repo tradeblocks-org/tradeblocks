@@ -172,7 +172,9 @@ describe("a short chain", () => {
         writtenRows: 0,
         refusedRows: count,
         message: expect.stringMatching(
-          new RegExp(`stored chain kept.*${count} distinct contracts.*stored one 100`),
+          new RegExp(
+            `stored chain kept.*${count} distinct contracts.*stored one 100.*intended, move .*aside`,
+          ),
         ),
       });
       expect(readFileSync(fileOf(TUE))).toEqual(before);
@@ -357,6 +359,7 @@ describe("MarketIngestor", () => {
       }),
       fetchContractList: async ({ underlying, as_of }) => {
         asked.push(as_of);
+        if (counts[`${underlying} ${as_of}`] < 0) throw new Error("connection reset");
         return { underlying, contracts: chain(as_of, counts[`${underlying} ${as_of}`] ?? 100) };
       },
     };
@@ -406,6 +409,19 @@ describe("MarketIngestor", () => {
     });
     expect(await strikes(WED)).toHaveLength(100);
     expect(await strikes(TUE)).toHaveLength(100);
+  });
+
+  it("still names a refused day when the provider breaks later in the range", async () => {
+    await store.writeChain("SPX", TUE, chain(TUE, 100));
+    await expect(
+      ingestor({ [`SPX ${TUE}`]: 1, [`SPX ${WED}`]: -1 }).ingestChain({
+        underlyings: ["SPX"],
+        from: FRI,
+        to: WED,
+      }),
+    ).rejects.toThrow(
+      /connection reset; refused before that: .*date=2026-01-20: stored chain kept/,
+    );
   });
 
   it("fails a refresh whose first chain is short, saves it and finishes the other names", async () => {
