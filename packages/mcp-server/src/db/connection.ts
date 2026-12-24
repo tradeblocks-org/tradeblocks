@@ -950,13 +950,21 @@ export async function upgradeToReadWrite(
 
   // Open directly in RW mode — do NOT go through getConnection() which would
   // downgrade back to RO immediately after init.
-  // storedDbPath/storedThreads/storedMemoryLimit are set by the initial getConnection() call.
-  const dbPath = storedDbPath || path.join(dataDir, "analytics.duckdb");
-  const threads = storedThreads || process.env.DUCKDB_THREADS || defaultThreads();
-  const memoryLimit = storedMemoryLimit || process.env.DUCKDB_MEMORY_LIMIT || defaultMemoryLimit();
-  if (!storedMarketDbPath) {
+  // Refresh stored paths whenever dataDir changes so a later caller (e.g., a
+  // second test fixture after closeConnection) never re-attaches and recreates
+  // a previously deleted dataDir's market.duckdb.
+  const expectedDbPath = path.join(dataDir, "analytics.duckdb");
+  if (storedDbPath !== expectedDbPath) {
+    storedDbPath = expectedDbPath;
+    storedMarketDbPath = resolveMarketDbPath(dataDir);
+  } else if (!storedMarketDbPath) {
     storedMarketDbPath = resolveMarketDbPath(dataDir);
   }
+  const dbPath = storedDbPath;
+  const threads = storedThreads || process.env.DUCKDB_THREADS || defaultThreads();
+  const memoryLimit = storedMemoryLimit || process.env.DUCKDB_MEMORY_LIMIT || defaultMemoryLimit();
+  storedThreads = threads;
+  storedMemoryLimit = memoryLimit;
 
   // Try RW with retries — another session may briefly hold the lock during its own sync.
   // After /mcp reconnect, the old process may not have released the DuckDB file lock yet,

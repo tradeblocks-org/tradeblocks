@@ -5,6 +5,7 @@ import { describe, it, expect } from "@jest/globals";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { registerSlippageTrendsTool } from "../../src/tools/reports/slippage-trends.ts";
 import { registerEdgeDecayTools } from "../../src/tools/edge-decay.ts";
+import { closeConnection } from "../../src/test-exports.ts";
 
 type ToolResult = {
   structuredContent?: Record<string, unknown>;
@@ -84,6 +85,7 @@ async function runSlippageTrends(
     expect(result.isError).not.toBe(true);
     return result;
   } finally {
+    await closeConnection();
     await fs.rm(root, { recursive: true, force: true });
   }
 }
@@ -179,6 +181,7 @@ describe("edge-decay MCP tools surface thin trends in summary and structured out
       const summaryText = result.content.map((c) => c.text ?? "").join("\n");
       expect(summaryText).toContain("thin");
     } finally {
+      await closeConnection();
       await fs.rm(root, { recursive: true, force: true });
     }
   });
