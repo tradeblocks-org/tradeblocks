@@ -215,7 +215,7 @@ export async function handleBatchExitAnalysis(
   const MAX_CONCURRENT_REPLAYS = 5;
 
   type ReplayOutcome =
-    | { ok: true; input: TradeInput }
+    | { ok: true; input: TradeInput; earlyCloses?: string[] }
     | { ok: false; tradeIndex: number; dateOpened: string; error: string };
 
   const outcomes = await mapWithLimit(
@@ -266,6 +266,7 @@ export async function handleBatchExitAnalysis(
 
         return {
           ok: true,
+          earlyCloses: replayResult.earlyCloses,
           input: {
             tradeIndex: tradeIdx,
             dateOpened,
@@ -289,10 +290,14 @@ export async function handleBatchExitAnalysis(
 
   const tradeInputs: TradeInput[] = [];
   const skippedTrades: Array<{ tradeIndex: number; dateOpened: string; error: string }> = [];
+  const earlyCloses: Array<{ tradeIndex: number; dates: string[] }> = [];
 
   for (const outcome of outcomes) {
     if (outcome.ok) {
       tradeInputs.push(outcome.input);
+      if (outcome.earlyCloses) {
+        earlyCloses.push({ tradeIndex: outcome.input.tradeIndex, dates: outcome.earlyCloses });
+      }
     } else {
       skippedTrades.push({
         tradeIndex: outcome.tradeIndex,
@@ -319,6 +324,13 @@ export async function handleBatchExitAnalysis(
       `Analyzed ${tradeInputs.length} trades (${skippedTrades.length} skipped, see skippedTrades)`,
     );
     result.skippedTrades = skippedTrades;
+  }
+
+  if (earlyCloses.length > 0) {
+    result.earlyCloses = earlyCloses;
+    result.summary +=
+      ` ${earlyCloses.length} trade(s) were held on a day the market closed early; ` +
+      "quotes after that close are not used (see earlyCloses).";
   }
 
   // 6. Load profile context if strategy is specified (per D-16)

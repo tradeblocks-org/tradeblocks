@@ -89,6 +89,8 @@ export interface ReplayResult {
   spotBasis?: "minute_open" | "bar_mark" | "mixed" | "daily_bar";
   /** Leg-minutes whose greeks are flagged `adjusted` (IV solved at the lower bound). */
   adjustedLegPoints?: number;
+  /** Days in the replay on which the market closed early; `notes` explains each. */
+  earlyCloses?: string[];
   /** What a reader of the greeks and marks needs to know about this replay's inputs. */
   notes?: string[];
 }
