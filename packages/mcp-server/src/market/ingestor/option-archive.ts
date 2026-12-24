@@ -17,8 +17,8 @@
  * through the stores' `writeFromSelect`, and checks the written row counts
  * against a count of the same SELECT.
  *
- * A write replaces the whole (underlying, date) partition, so a day that already
- * holds data is skipped unless the caller asks for `onExisting: "replace"`;
+ * A day that already holds data is skipped unless the caller asks for
+ * `onExisting: "replace"`, which replaces the whole (underlying, date) partition;
  * a narrower slice can then never silently delete a broader one. Skipping also
  * makes repeated calls resume where the previous call stopped. Existence is
  * probed on the partition files; a day whose existence cannot be determined is
@@ -35,7 +35,10 @@ import { copyFileSync, linkSync, renameSync, statSync, unlinkSync } from "fs";
 import * as path from "path";
 import type { DuckDBConnection } from "@duckdb/node-api";
 import { getMarketStoresAuthority, type MarketStores } from "../stores/index.ts";
-import { resolveCanonicalMarketPartitionDir } from "../../db/market-datasets.ts";
+import {
+  resolveCanonicalMarketPartitionDir,
+  withMarketPartitionLock,
+} from "../../db/market-datasets.ts";
 import { createMarketParquetViews } from "../../db/market-views.ts";
 import {
   XNYS_SESSION_CALENDAR_SUPPORTED_FROM,
@@ -431,20 +434,40 @@ async function describeSource(
  * second. A failed quote write publishes nothing; a failed chain write puts the
  * quote partition back as it was, so readers keep the previous complete day
  * (or, for a new day, nothing).
+ *
+ * Both partitions stay locked from the snapshot to the restore. Without that,
+ * a restore could put back a file another writer has added rows to meanwhile.
  */
-async function writeDay(
+function writeDay(
   conn: DuckDBConnection,
   stores: MarketStores,
   dataDir: string,
   partition: { underlying: string; date: string },
   chainSql: string,
   quoteSql: string,
+  replaceExisting: boolean,
+): Promise<{ chain: { rowCount: number }; quotes: { rowCount: number } }> {
+  return withMarketPartitionLock(dataDir, "option_quote_minutes", partition, () =>
+    withMarketPartitionLock(dataDir, "option_chain", partition, () =>
+      writeDayLocked(conn, stores, dataDir, partition, chainSql, quoteSql, replaceExisting),
+    ),
+  );
+}
+
+async function writeDayLocked(
+  conn: DuckDBConnection,
+  stores: MarketStores,
+  dataDir: string,
+  partition: { underlying: string; date: string },
+  chainSql: string,
+  quoteSql: string,
+  replaceExisting: boolean,
 ): Promise<{ chain: { rowCount: number }; quotes: { rowCount: number } }> {
   const files = partitionFiles(dataDir, partition.underlying, partition.date);
   const quoteBackup = snapshot(files.quote);
   let quotes: { rowCount: number };
   try {
-    quotes = await stores.quote.writeFromSelect(partition, quoteSql);
+    quotes = await stores.quote.writeFromSelect(partition, quoteSql, { replaceExisting });
   } catch (err) {
     discard(quoteBackup);
     throw err;
@@ -635,6 +658,7 @@ export async function importOptionArchive(
         partition,
         chainSql,
         quoteSql,
+        opts.onExisting === "replace",
       );
       const written: DayCount = {
         date: day,

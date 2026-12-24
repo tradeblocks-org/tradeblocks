@@ -12,9 +12,15 @@ import type { StoreContext, BarRow, CoverageReport } from "./types.ts";
 import { resolveMarketDir } from "../../db/market-datasets.ts";
 import { listExcludedXnysPartitionValues, listXnysSessionPartitionValues } from "./coverage.ts";
 import { buildLastDayUpperEtClause } from "./spot-sql.ts";
+import type { PartitionImportOptions } from "../../db/parquet-writer.ts";
 
 function escapeSqlLiteral(value: string): string {
   return value.replace(/'/g, "''");
+}
+
+export interface SpotWriteOptions {
+  /** Size of the bars in minutes (1440 for daily). Inferred from their times when omitted. */
+  barMinutes?: number;
 }
 
 export class MarketDataAuthorityError extends Error {
@@ -168,7 +174,28 @@ export abstract class SpotStore {
     return this.ctx.dataDir;
   }
 
-  abstract writeBars(ticker: string, date: string, bars: BarRow[]): Promise<void>;
+  /** Whether `writeFromSelect` can replace a stored day. Only Parquet partitions can. */
+  public get supportsReplace(): boolean {
+    return this.ctx.parquetMode;
+  }
+
+  /**
+   * Merge one session's bars by minute.
+   *
+   * Parquet mode: a new bar replaces the stored one for the same minute, and
+   * stored bars that did not arrive stay. Bars of another size (daily, 5-minute)
+   * only replace the stored day when they cover every stored minute; otherwise
+   * nothing is written and `StoredDataKeptError` is thrown. Spot rows carry no
+   * vendor, so a change of vendor cannot be seen here.
+   *
+   * DuckDB mode: `INSERT OR REPLACE` by minute, without the bar-size check.
+   */
+  abstract writeBars(
+    ticker: string,
+    date: string,
+    bars: BarRow[],
+    options?: SpotWriteOptions,
+  ): Promise<void>;
 
   /**
    * Write bars for a single (ticker, date) partition from a user-supplied SELECT.
@@ -180,14 +207,15 @@ export abstract class SpotStore {
    * but will be written to the named partition's location (Parquet) or the
    * single table (DuckDB).
    *
-   * Parquet mode: `COPY (select) TO spot/ticker=X/date=Y/data.parquet` via
-   * the shared staging-table helper.
+   * Parquet mode: rows merge as in `writeBars` unless `replaceExisting` is set.
+   * `rowCount` is the number of selected rows written.
    *
    * DuckDB mode: `INSERT OR REPLACE INTO market.spot (cols...) <select>`.
    */
   abstract writeFromSelect(
     partition: { ticker: string; date: string },
     selectSql: string,
+    options?: PartitionImportOptions,
   ): Promise<{ rowCount: number }>;
 
   /** Optional inclusive YYYY-MM-DDTHH:mm ET bound on `to`; no bound preserves full days. */

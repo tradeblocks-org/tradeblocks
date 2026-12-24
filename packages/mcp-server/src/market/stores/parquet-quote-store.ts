@@ -26,7 +26,13 @@ import type {
 } from "./types.ts";
 import { listXnysSessionPartitionValues } from "./coverage.ts";
 import { isXnysSessionDate } from "../provenance/xnys-session-calendar.ts";
-import { resolveMarketDir, writeQuoteMinutesPartition } from "../../db/market-datasets.ts";
+import {
+  resolveMarketDir,
+  withMarketPartitionLock,
+  writeQuoteMinutesPartition,
+} from "../../db/market-datasets.ts";
+import { StoredDataKeptError, type PartitionImportOptions } from "../../db/parquet-writer.ts";
+import { OPTION_QUOTE_MID_GREEKS_GAMMA_SOURCE } from "../../utils/providers/thetadata/quote-mid-greeks.ts";
 import { extractRoot } from "../tickers/resolver.ts";
 import {
   describeQueryColumns,
@@ -81,6 +87,33 @@ function isValidQuotePrice(q: QuoteRow): boolean {
   return (
     Number.isFinite(q.bid) && q.bid >= 0 && Number.isFinite(q.ask) && q.ask > 0 && q.bid <= q.ask
   );
+}
+
+/** Minute key; imported files may store seconds as well. */
+const MINUTE_SQL = `substr(CAST(time AS VARCHAR), 1, 5)`;
+
+/**
+ * Vendor a row names, or NULL. The same evidence as `quoteMinuteTiming`:
+ * `source = 'nbbo'` is written for both vendors, so it names neither.
+ */
+const VENDOR_SQL = `CASE
+  WHEN source = 'synth_close' OR greeks_source = 'massive' THEN 'massive'
+  WHEN greeks_source = 'thetadata' OR gamma_source = '${OPTION_QUOTE_MID_GREEKS_GAMMA_SOURCE}'
+    THEN 'thetadata' END`;
+
+/**
+ * One row per contract with the vendor and quote type its rows name. Not every
+ * row of a download names its vendor, so the named values speak for all.
+ * `single` is false when a contract already holds more than one of either.
+ */
+function contractSourcesSql(rows: string): string {
+  return `SELECT ticker, COUNT(*) AS row_count, COUNT(DISTINCT minute) AS minutes,
+                 COALESCE(string_agg(DISTINCT vendor, '+' ORDER BY vendor), 'unlabelled vendor')
+                   || '/' ||
+                 COALESCE(string_agg(DISTINCT source, '+' ORDER BY source), 'unlabelled type')
+                   AS label,
+                 COUNT(DISTINCT vendor) <= 1 AND COUNT(DISTINCT source) <= 1 AS single
+            FROM ${rows} GROUP BY ticker`;
 }
 
 export class ParquetQuoteStore extends QuoteStore {
@@ -183,42 +216,7 @@ export class ParquetQuoteStore extends QuoteStore {
       } finally {
         appender.closeSync();
       }
-      let selectQuery = `SELECT * FROM "${staging}"`;
-      const existingFile = path.join(
-        resolveMarketDir(this.ctx.dataDir),
-        "option_quote_minutes",
-        `underlying=${underlying}`,
-        `date=${date}`,
-        "data.parquet",
-      );
-      let retainedExistingRows = 0;
-      if (existsSync(existingFile)) {
-        const source = readParquetFilesSql([existingFile]);
-        const columns = await describeQueryColumns(this.ctx.conn, `SELECT * FROM ${source}`);
-        // Do not cast retained greeks to REAL: legacy DOUBLE values must survive unchanged.
-        const projection = quoteParquetCanonicalProjection(columns, "q");
-        selectQuery += ` UNION ALL
-          SELECT ${projection} FROM ${source} AS q
-          WHERE q.ticker NOT IN (SELECT ticker FROM "${staging}")`;
-        if (dropped > 0) {
-          const retainedReader = await this.ctx.conn.runAndReadAll(
-            `SELECT COUNT(*)::BIGINT FROM ${source} AS q
-             WHERE q.ticker NOT IN (SELECT ticker FROM "${staging}")`,
-          );
-          retainedExistingRows = Number(retainedReader.getRows()[0][0]);
-        }
-      }
-      const quality =
-        dropped === 0
-          ? ({ kind: "writer-input-complete" } as const)
-          : { inputRows: quotes.length + retainedExistingRows, droppedRows: dropped };
-      await writeQuoteMinutesPartition(this.ctx.conn, {
-        dataDir: this.ctx.dataDir,
-        underlying,
-        date,
-        selectQuery,
-        quality,
-      });
+      await this.mergeStaged(staging, underlying, date, cleanQuotes.length, dropped);
     } finally {
       try {
         await this.ctx.conn.run(`DROP TABLE IF EXISTS "${staging}"`);
@@ -231,20 +229,209 @@ export class ParquetQuoteStore extends QuoteStore {
   async writeFromSelect(
     partition: { underlying: string; date: string },
     selectSql: string,
+    options: PartitionImportOptions = {},
   ): Promise<{ rowCount: number }> {
+    const { underlying, date } = partition;
     const columns = await describeQueryColumns(this.ctx.conn, selectSql);
     // Force REAL greeks on write regardless of source type — keeps parquet
     // footprint half-size vs DOUBLE without depending on upstream producers
     // to cast correctly.
     const projection = quoteParquetCanonicalWriteProjection(columns, "q");
-    const { rowCount } = await writeQuoteMinutesPartition(this.ctx.conn, {
-      dataDir: this.ctx.dataDir,
-      underlying: partition.underlying,
-      date: partition.date,
-      selectQuery: `SELECT ${projection} FROM (${selectSql}) AS q`,
-      quality: { kind: "writer-input-complete" },
+    const selectQuery = `SELECT ${projection} FROM (${selectSql}) AS q`;
+    const file = this.partitionFile(underlying, date);
+    return this.locked(underlying, date, async () => {
+      const exists = existsSync(file);
+      if (!exists || options.replaceExisting) {
+        const before = exists ? await this.partitionSize(file) : null;
+        const { rowCount } = await writeQuoteMinutesPartition(this.ctx.conn, {
+          dataDir: this.ctx.dataDir,
+          underlying,
+          date,
+          selectQuery,
+          quality: { kind: "writer-input-complete" },
+        });
+        if (before) {
+          const after = await this.partitionSize(file);
+          console.warn(
+            `ParquetQuoteStore.writeFromSelect: replaced stored quotes on request ` +
+              `(underlying=${underlying} date=${date}): removed ${before.rows} rows of ` +
+              `${before.contracts} contracts, wrote ${after.rows} rows of ${after.contracts}`,
+          );
+        }
+        return { rowCount };
+      }
+      const staging = `_quote_import_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+      try {
+        await this.ctx.conn.run(`CREATE TEMP TABLE "${staging}" AS ${selectQuery}`);
+        const rows = await this.countRows(`"${staging}"`);
+        if (rows > 0) await this.mergeStaged(staging, underlying, date, rows, 0);
+        return { rowCount: rows };
+      } finally {
+        await this.dropTable(staging);
+      }
     });
-    return { rowCount };
+  }
+
+  private partitionFile(underlying: string, date: string): string {
+    return path.join(
+      resolveMarketDir(this.ctx.dataDir),
+      "option_quote_minutes",
+      `underlying=${underlying}`,
+      `date=${date}`,
+      "data.parquet",
+    );
+  }
+
+  private locked<T>(underlying: string, date: string, operation: () => Promise<T>): Promise<T> {
+    return withMarketPartitionLock(
+      this.ctx.dataDir,
+      "option_quote_minutes",
+      { underlying, date },
+      operation,
+    );
+  }
+
+  private async countRows(from: string): Promise<number> {
+    const reader = await this.ctx.conn.runAndReadAll(`SELECT COUNT(*)::BIGINT FROM ${from}`);
+    return Number(reader.getRows()[0][0]);
+  }
+
+  private async partitionSize(file: string): Promise<{ rows: number; contracts: number }> {
+    const reader = await this.ctx.conn.runAndReadAll(
+      `SELECT COUNT(*)::BIGINT, COUNT(DISTINCT ticker)::BIGINT FROM ${readParquetFilesSql([file])}`,
+    );
+    const [rows, contracts] = reader.getRows()[0];
+    return { rows: Number(rows), contracts: Number(contracts) };
+  }
+
+  private async dropTable(name: string): Promise<void> {
+    try {
+      await this.ctx.conn.run(`DROP TABLE IF EXISTS "${name}"`);
+    } catch {
+      /* best-effort */
+    }
+  }
+
+  /**
+   * Merge the staged rows into the stored partition by contract and minute.
+   *
+   * Sources are never mixed inside a contract: readers such as
+   * `quoteMinuteTiming` judge a contract's whole day by its labelled rows. A
+   * contract is accepted when it is new, when it covers every stored minute, or
+   * when both sides name the same single vendor and quote type (or neither
+   * names one). Anything else keeps its stored rows and is reported by throwing
+   * after the accepted contracts are saved.
+   */
+  private async mergeStaged(
+    staging: string,
+    underlying: string,
+    date: string,
+    stagedRows: number,
+    droppedRows: number,
+  ): Promise<void> {
+    const { conn, dataDir } = this.ctx;
+    const file = this.partitionFile(underlying, date);
+    const decisions = `${staging}_contracts`;
+    await this.locked(underlying, date, async () => {
+      const write = (selectQuery: string, written: number, notWritten: number) =>
+        writeQuoteMinutesPartition(conn, {
+          dataDir,
+          underlying,
+          date,
+          selectQuery,
+          quality:
+            notWritten === 0
+              ? { kind: "writer-input-complete" }
+              : { inputRows: written + notWritten, droppedRows: notWritten },
+        });
+      if (!existsSync(file)) {
+        await write(`SELECT * FROM "${staging}"`, stagedRows, droppedRows);
+        return;
+      }
+
+      const source = readParquetFilesSql([file]);
+      const columns = await describeQueryColumns(conn, `SELECT * FROM ${source}`);
+      // Do not cast retained greeks to REAL: legacy DOUBLE values must survive unchanged.
+      const projection = quoteParquetCanonicalProjection(columns, "q");
+      try {
+        await conn.run(
+          `CREATE TEMP TABLE "${decisions}" AS
+           WITH incoming_rows AS (
+             SELECT ticker, ${MINUTE_SQL} AS minute, source, ${VENDOR_SQL} AS vendor
+               FROM "${staging}"
+           ), stored_rows AS (
+             SELECT ticker, ${MINUTE_SQL} AS minute, source, ${VENDOR_SQL} AS vendor
+               FROM (SELECT ${projection} FROM ${source} AS q
+                      WHERE q.ticker IN (SELECT ticker FROM "${staging}"))
+           ), incoming AS (${contractSourcesSql("incoming_rows")}),
+           stored AS (${contractSourcesSql("stored_rows")}),
+           missing AS (
+             SELECT s.ticker, COUNT(DISTINCT s.minute) AS minutes
+               FROM stored_rows AS s
+              WHERE NOT EXISTS (
+                SELECT 1 FROM incoming_rows AS i
+                 WHERE i.ticker = s.ticker AND i.minute = s.minute)
+              GROUP BY s.ticker
+           )
+           SELECT i.ticker, i.row_count, i.minutes AS incoming_minutes, i.label AS incoming_label,
+                  s.minutes AS stored_minutes, s.label AS stored_label,
+                  COALESCE(m.minutes, 0) AS missing_minutes,
+                  (s.ticker IS NULL OR m.ticker IS NULL
+                    OR (i.single AND s.single AND i.label = s.label)) AS accepted
+             FROM incoming AS i
+             LEFT JOIN stored AS s ON s.ticker = i.ticker
+             LEFT JOIN missing AS m ON m.ticker = i.ticker`,
+        );
+        const refused = (
+          await conn.runAndReadAll(
+            `SELECT ticker, stored_minutes, incoming_minutes, missing_minutes, stored_label,
+                    incoming_label, row_count
+               FROM "${decisions}" WHERE NOT accepted ORDER BY ticker`,
+          )
+        ).getRows();
+        const refusedRows = refused.reduce((sum, row) => sum + Number(row[6]), 0);
+        const acceptedRows = stagedRows - refusedRows;
+        if (acceptedRows > 0) {
+          const accepted = `SELECT ticker FROM "${decisions}" WHERE accepted`;
+          const retained = `FROM ${source} AS q
+            WHERE NOT EXISTS (
+              SELECT 1 FROM "${staging}" AS n
+               WHERE n.ticker = q.ticker
+                 AND substr(CAST(n.time AS VARCHAR), 1, 5) = substr(CAST(q.time AS VARCHAR), 1, 5)
+                 AND n.ticker IN (${accepted}))`;
+          const notWritten = droppedRows + refusedRows;
+          const retainedRows =
+            notWritten === 0
+              ? 0
+              : Number(
+                  (await conn.runAndReadAll(`SELECT COUNT(*)::BIGINT ${retained}`)).getRows()[0][0],
+                );
+          await write(
+            `SELECT * FROM "${staging}" WHERE ticker IN (${accepted})
+             UNION ALL SELECT ${projection} ${retained}`,
+            acceptedRows + retainedRows,
+            notWritten,
+          );
+        }
+        if (refused.length > 0) {
+          throw new StoredDataKeptError(
+            `quotes underlying=${underlying} date=${date}`,
+            refused.map((row) => ({
+              name: String(row[0]),
+              storedMinutes: Number(row[1]),
+              incomingMinutes: Number(row[2]),
+              missingMinutes: Number(row[3]),
+              storedSource: String(row[4]),
+              incomingSource: String(row[5]),
+            })),
+            acceptedRows,
+            refusedRows,
+          );
+        }
+      } finally {
+        await this.dropTable(decisions);
+      }
+    });
   }
 
   async readQuotes(

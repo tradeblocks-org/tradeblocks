@@ -37,6 +37,7 @@ import {
   type AffectedByTicker,
   type RecomputedRange,
 } from "../../utils/enrichment-recompute.ts";
+import { StoredDataKeptError, type PartitionImportOptions } from "../../db/parquet-writer.ts";
 
 export interface MarketIngestorDeps {
   stores: MarketStores;
@@ -139,6 +140,50 @@ function computeFailureEntry(
 
 function providerErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const STORED_DATA_KEPT = "stored_data_kept";
+const MAX_LISTED_REFUSALS = 20;
+
+const TIMESPAN_MINUTES: Readonly<Record<string, number>> = {
+  "1m": 1,
+  "5m": 5,
+  "15m": 15,
+  "1h": 60,
+  "1d": 1440,
+};
+
+/**
+ * Run one partition write. When the store kept stored data instead of the new
+ * rows, note it and carry on, so the remaining tickers and dates still get
+ * theirs; `withRefusals` then fails the operation with the whole list.
+ *
+ * @returns new rows that were not written
+ */
+async function noteRefusal(refusals: string[], write: () => Promise<void>): Promise<number> {
+  try {
+    await write();
+    return 0;
+  } catch (error) {
+    if (!(error instanceof StoredDataKeptError)) throw error;
+    console.warn(`[market-ingestor] ${error.message}`);
+    refusals.push(error.message);
+    return error.refusedRows;
+  }
+}
+
+function withRefusals(result: IngestResult, refusals: readonly string[]): IngestResult {
+  if (refusals.length === 0) return result;
+  const listed = refusals.slice(0, MAX_LISTED_REFUSALS);
+  if (refusals.length > listed.length) {
+    listed.push(`and ${refusals.length - listed.length} more (see details.refusals)`);
+  }
+  return {
+    ...result,
+    status: "error",
+    error: [result.error, ...listed].filter(Boolean).join("; "),
+    details: { ...(result.details ?? {}), reason: STORED_DATA_KEPT, refusals: [...refusals] },
+  };
 }
 
 /** Identify dates known to be full-day XNYS closures. */
@@ -307,6 +352,7 @@ export class MarketIngestor {
     let totalRows = 0;
     let minDate: string | undefined;
     let maxDate: string | undefined;
+    const refusals: string[] = [];
     const providerTimespan = this.timespanToProviderArgs(timespan);
 
     for (const ticker of opts.tickers) {
@@ -319,7 +365,7 @@ export class MarketIngestor {
         assetClass,
         providerTimespan,
       );
-      if (unsupported) return unsupported;
+      if (unsupported) return withRefusals(unsupported, refusals);
       let bars: BarRow[];
       try {
         bars = await provider.fetchBars({
@@ -337,7 +383,7 @@ export class MarketIngestor {
           error,
           assetClass,
         );
-        if (mapped) return mapped;
+        if (mapped) return withRefusals(mapped, refusals);
         throw error;
       }
 
@@ -352,7 +398,12 @@ export class MarketIngestor {
         written[written.length - 1],
         async () => {
           for (const [date, dayBars] of byDate) {
-            await this.deps.stores.spot.writeBars(normalizedTicker, date, dayBars);
+            const refused = await noteRefusal(refusals, () =>
+              this.deps.stores.spot.writeBars(normalizedTicker, date, dayBars, {
+                barMinutes: TIMESPAN_MINUTES[timespan],
+              }),
+            );
+            if (refused > 0) continue;
             totalRows += dayBars.length;
             if (!minDate || date < minDate) minDate = date;
             if (!maxDate || date > maxDate) maxDate = date;
@@ -366,12 +417,15 @@ export class MarketIngestor {
         ? null
         : await this.triggerPerTickerEnrichment(opts.tickers, minDate, maxDate!);
 
-    return {
-      status: "ok",
-      rowsWritten: totalRows,
-      dateRange: minDate ? { from: minDate, to: maxDate! } : undefined,
-      enrichment,
-    };
+    return withRefusals(
+      {
+        status: "ok",
+        rowsWritten: totalRows,
+        dateRange: minDate ? { from: minDate, to: maxDate! } : undefined,
+        enrichment,
+      },
+      refusals,
+    );
   }
 
   private resolveProvider(override?: "massive" | "thetadata"): MarketDataProvider {
@@ -521,6 +575,8 @@ export class MarketIngestor {
     if (result.status !== "unsupported" && result.status !== "error") {
       return result;
     }
+    // Stored data that refused the new rows is a failure to report, not a cache hit.
+    if (result.details?.reason === STORED_DATA_KEPT) return result;
 
     try {
       const coverage =
@@ -729,6 +785,8 @@ export class MarketIngestor {
     const requests: NonNullable<IngestResult["requests"]> = [];
     const pending: PendingQuotePartitions = new Map();
     let pendingRows = 0;
+    const refusals: string[] = [];
+    let stopped: IngestResult | undefined;
 
     try {
       for (const ticker of tickers) {
@@ -748,14 +806,15 @@ export class MarketIngestor {
           }
         } catch (error) {
           const mapped = this.mapProviderFailure(provider, "quotes", ticker, error, "option");
-          if (mapped) return mapped;
-          throw error;
+          if (!mapped) throw error;
+          stopped = mapped;
+          break;
         }
         const written = await this.collectQuotesForTicker(provider, ticker, quotes, pending);
         pendingRows += written.pendingRowsDelta;
         if (pendingRows >= PENDING_QUOTE_FLUSH_ROW_THRESHOLD) {
           try {
-            await this.publishQuotePartitions(pending);
+            totalRows -= await this.publishQuotePartitions(pending, refusals);
           } finally {
             // Do not retry an unsuccessful publication in the outer finally flush.
             pending.clear();
@@ -769,27 +828,31 @@ export class MarketIngestor {
       }
     } finally {
       // Earlier successful tickers must persist even if a later provider request fails.
-      await this.publishQuotePartitions(pending);
+      totalRows -= await this.publishQuotePartitions(pending, refusals);
     }
+    if (stopped) return withRefusals(stopped, refusals);
 
     const failedRequests = requests.filter((request) => request.outcome === "error").length;
-    return {
-      status:
-        failedRequests > 0
-          ? failedRequests === requests.length
-            ? "error"
-            : "partial"
-          : skipped.length > 0
-            ? "partial"
-            : "ok",
-      rowsWritten: totalRows,
-      dateRange: minDate ? { from: minDate, to: maxDate! } : undefined,
-      ...(skipped.length > 0 ? { skipped } : {}),
-      ...(requests.length > 0 ? { requests } : {}),
-      ...(failedRequests > 0
-        ? { error: `${failedRequests} quote request(s) failed; see requests[]` }
-        : {}),
-    };
+    return withRefusals(
+      {
+        status:
+          failedRequests > 0
+            ? failedRequests === requests.length
+              ? "error"
+              : "partial"
+            : skipped.length > 0
+              ? "partial"
+              : "ok",
+        rowsWritten: totalRows,
+        dateRange: minDate ? { from: minDate, to: maxDate! } : undefined,
+        ...(skipped.length > 0 ? { skipped } : {}),
+        ...(requests.length > 0 ? { requests } : {}),
+        ...(failedRequests > 0
+          ? { error: `${failedRequests} quote request(s) failed; see requests[]` }
+          : {}),
+      },
+      refusals,
+    );
   }
 
   /**
@@ -819,11 +882,18 @@ export class MarketIngestor {
     let minDate: string | undefined;
     let maxDate: string | undefined;
     const skipped: IngestSkippedBatch[] = [];
+    const refusals: string[] = [];
 
     for (const underlying of underlyings) {
       const upperUnderlying = underlying.toUpperCase();
       for (const date of dates) {
-        const drain = await this.drainBulkQuotes(provider, upperUnderlying, date, onProgress);
+        const drain = await this.drainBulkQuotes(
+          provider,
+          upperUnderlying,
+          date,
+          refusals,
+          onProgress,
+        );
         if (drain.rowsWritten > 0) {
           totalRows += drain.rowsWritten;
           if (!minDate || date < minDate) minDate = date;
@@ -841,12 +911,15 @@ export class MarketIngestor {
       }
     }
 
-    return {
-      status: skipped.length > 0 ? "partial" : "ok",
-      rowsWritten: totalRows,
-      dateRange: minDate ? { from: minDate, to: maxDate! } : undefined,
-      ...(skipped.length > 0 ? { skipped } : {}),
-    };
+    return withRefusals(
+      {
+        status: skipped.length > 0 ? "partial" : "ok",
+        rowsWritten: totalRows,
+        dateRange: minDate ? { from: minDate, to: maxDate! } : undefined,
+        ...(skipped.length > 0 ? { skipped } : {}),
+      },
+      refusals,
+    );
   }
 
   /**
@@ -867,8 +940,8 @@ export class MarketIngestor {
 
   /**
    * Consume the entire bulk-quote stream for one (underlying, date) and write
-   * once at the end. writeQuotes replaces all rows for each incoming ticker,
-   * so splitting one ticker's minutes across flushes would lose earlier minutes.
+   * once at the end. writeQuotes compares a contract's vendor and minutes with
+   * what is stored, so it must see all of the contract's rows in one batch.
    * Peak heap is ~O(rows × row-size) per underlying per day (~700MB for a full
    * SPX day), matching the old wildcard-bulk drain script.
    */
@@ -876,6 +949,7 @@ export class MarketIngestor {
     provider: MarketDataProvider,
     upperUnderlying: string,
     date: string,
+    refusals: string[],
     onProgress?: BulkProgressReporter,
   ): Promise<{ rowsWritten: number; skipped: IngestSkippedBatch[] }> {
     // Tickers → resolved underlying mapping is cached per call; the typical
@@ -1033,8 +1107,10 @@ export class MarketIngestor {
         skipped.push(computeFailure);
       }
       if (gap || computeFailure) continue;
-      await this.deps.stores.quote.writeQuotes(resolvedUnderlying, date, enriched.rows);
-      totalRows += rows.length;
+      const refusedRows = await noteRefusal(refusals, () =>
+        this.deps.stores.quote.writeQuotes(resolvedUnderlying, date, enriched.rows),
+      );
+      totalRows += rows.length - refusedRows;
     }
     return { rowsWritten: totalRows, skipped };
   }
@@ -1168,16 +1244,24 @@ export class MarketIngestor {
     return { rowsWritten, pendingRowsDelta, minDate, maxDate, skipped };
   }
 
-  private async publishQuotePartitions(pending: PendingQuotePartitions): Promise<void> {
+  /** @returns rows the store refused; their partitions are named in `refusals`. */
+  private async publishQuotePartitions(
+    pending: PendingQuotePartitions,
+    refusals: string[],
+  ): Promise<number> {
+    let refusedRows = 0;
     for (const [underlying, dates] of pending) {
       for (const [date, tickers] of dates) {
         const rows: QuoteRow[] = [];
         for (const batch of tickers.values()) {
           for (const row of batch) rows.push(row);
         }
-        await this.deps.stores.quote.writeQuotes(underlying, date, rows);
+        refusedRows += await noteRefusal(refusals, () =>
+          this.deps.stores.quote.writeQuotes(underlying, date, rows),
+        );
       }
     }
+    return refusedRows;
   }
 
   async ingestChain(opts: IngestChainOptions): Promise<IngestResult> {
@@ -1373,7 +1457,9 @@ export class MarketIngestor {
    * handles mode-routing (Parquet COPY vs DuckDB INSERT) so this dispatch
    * layer stays provider-agnostic and format-agnostic.
    */
-  async ingestFlatFile(opts: IngestFlatFileOptions): Promise<IngestResult> {
+  async ingestFlatFile(
+    opts: IngestFlatFileOptions & PartitionImportOptions,
+  ): Promise<IngestResult> {
     const selectError = validateImportSelect(opts.selectSql);
     if (selectError) {
       return { status: "error", rowsWritten: 0, error: selectError };
@@ -1399,9 +1485,18 @@ export class MarketIngestor {
               error: "partition.ticker is required for datasetType='spot_bars'",
             };
           }
+          if (opts.replaceExisting && !this.deps.stores.spot.supportsReplace) {
+            return {
+              status: "error",
+              rowsWritten: 0,
+              error:
+                "replacing a stored spot day needs Parquet storage (TRADEBLOCKS_PARQUET=true); nothing was written",
+            };
+          }
           const { rowCount } = await this.deps.stores.spot.writeFromSelect(
             { ticker: ticker.toUpperCase(), date: partitionDate },
             opts.selectSql,
+            { replaceExisting: opts.replaceExisting },
           );
           return {
             status: "ok",
@@ -1421,6 +1516,7 @@ export class MarketIngestor {
           const { rowCount } = await this.deps.stores.quote.writeFromSelect(
             { underlying: underlying.toUpperCase(), date: partitionDate },
             opts.selectSql,
+            { replaceExisting: opts.replaceExisting },
           );
           return {
             status: "ok",
@@ -1459,7 +1555,7 @@ export class MarketIngestor {
     } catch (err) {
       return {
         status: "error",
-        rowsWritten: 0,
+        rowsWritten: err instanceof StoredDataKeptError ? err.writtenRows : 0,
         error: err instanceof Error ? err.message : String(err),
       };
     }
