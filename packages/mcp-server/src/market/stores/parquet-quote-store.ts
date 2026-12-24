@@ -689,6 +689,42 @@ export class ParquetQuoteStore extends QuoteStore {
     });
   }
 
+  async readPartitionMinutes(
+    partition: string,
+    date: string,
+    occTickers: string[],
+    timeTo: string,
+  ): Promise<
+    { ticker: string; time: string; bid: number | null; ask: number | null; mid: number | null }[]
+  > {
+    const file = path.join(
+      resolveMarketDir(this.ctx.dataDir),
+      "option_quote_minutes",
+      `underlying=${partition}`,
+      `date=${date}`,
+      "data.parquet",
+    );
+    if (occTickers.length === 0 || !existsSync(file)) return [];
+    const source = readParquetFilesSql([file]);
+    const columns = await describeReadParquetColumns(this.ctx.conn, source);
+    const mid = columns.has("mid") ? "q.mid" : "(q.bid + q.ask) / 2";
+    const tickerList = occTickers.map((t) => `'${escapeSqlLiteral(t)}'`).join(", ");
+    const reader = await this.ctx.conn.runAndReadAll(
+      `SELECT q.ticker, q.time, q.bid, q.ask, ${mid}
+         FROM ${source} AS q
+        WHERE q.ticker IN (${tickerList}) AND q.time <= '${escapeSqlLiteral(timeTo)}'
+        ORDER BY q.ticker, q.time`,
+    );
+    const num = (x: unknown) => (x == null ? null : Number(x));
+    return reader.getRows().map((r) => ({
+      ticker: String(r[0]),
+      time: String(r[1]),
+      bid: num(r[2]),
+      ask: num(r[3]),
+      mid: num(r[4]),
+    }));
+  }
+
   async getCoverage(underlying: string, from: string, to: string): Promise<CoverageReport> {
     const dir = path.join(
       resolveMarketDir(this.ctx.dataDir),
