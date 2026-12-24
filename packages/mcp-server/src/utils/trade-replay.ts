@@ -263,6 +263,25 @@ export function quoteMinuteTiming(rows: readonly QuoteRow[]): QuoteMinuteTiming 
   return start ? "start" : "unknown";
 }
 
+/** Operator setting: what "unknown" quotes of this data store are. */
+export const UNKNOWN_QUOTE_TIMING_ENV = "TRADEBLOCKS_UNKNOWN_QUOTE_TIMING";
+
+/**
+ * Whether the operator declares that quotes without provider provenance were
+ * taken at the start of the minute (`start`), e.g. a ThetaData archive import.
+ * Read per call. Unset or empty: false. Any other value is an error, never a
+ * silent fallback. Quotes whose provenance names another timing are unaffected.
+ */
+export function unknownQuotesAreMinuteStart(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[UNKNOWN_QUOTE_TIMING_ENV];
+  if (raw === undefined || raw.trim() === "") return false;
+  if (raw.trim() === "start") return true;
+  throw new Error(
+    `${UNKNOWN_QUOTE_TIMING_ENV} must be "start", got ${JSON.stringify(raw)}; unset it to keep ` +
+      "quotes of unknown timing on the underlying bar's mark",
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Leg quote resolution (SPX root → SPXW PM series)
 // ---------------------------------------------------------------------------

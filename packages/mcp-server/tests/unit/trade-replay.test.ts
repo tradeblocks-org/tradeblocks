@@ -9,6 +9,7 @@ import {
   NO_BID_MAX_ASK,
   usableLegQuotes,
   quoteMinuteTiming,
+  unknownQuotesAreMinuteStart,
   SESSION_OPEN_CUTOFF,
   isPossibleSpxAmMonthlyExpiry,
   spxPmSeries,
@@ -1073,6 +1074,18 @@ describe("usableLegQuotes", () => {
   test("an opening-rotation quote is not the last two-sided price", () => {
     const rows = [row("09:31", 4, 6), row("09:32", 0, 0.05)];
     expect(usableLegQuotes(rows)).toEqual({ quotes: [rows[1]], rejectedNoBidRows: 0 });
+  });
+});
+
+describe("unknownQuotesAreMinuteStart", () => {
+  const KEY = "TRADEBLOCKS_UNKNOWN_QUOTE_TIMING";
+  test("off by default, on for start, any other value is refused", () => {
+    expect(unknownQuotesAreMinuteStart({})).toBe(false);
+    expect(unknownQuotesAreMinuteStart({ [KEY]: "" })).toBe(false);
+    expect(unknownQuotesAreMinuteStart({ [KEY]: "start" })).toBe(true);
+    expect(() => unknownQuotesAreMinuteStart({ [KEY]: "end" })).toThrow(
+      /TRADEBLOCKS_UNKNOWN_QUOTE_TIMING must be "start", got "end"/,
+    );
   });
 });
 
