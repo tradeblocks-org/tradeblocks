@@ -1,8 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DuckDBConnection } from "@duckdb/node-api";
-import { constants, readFileSync } from "node:fs";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
-import { hostname } from "node:os";
 import * as path from "node:path";
 import {
   addressBytes,
@@ -15,6 +14,7 @@ import {
 } from "./canonical-json.ts";
 import { ContentObjectCollisionError, ContentObjectStore } from "./content-object-store.ts";
 import { DurableDirectories, syncDirectory } from "./durable-directory.ts";
+import { partitionIdentityDigest, withPartitionLock } from "./partition-lock.ts";
 import {
   canonicalPartitionDataset,
   canonicalPartitionRelativePath,
@@ -116,23 +116,6 @@ export interface FilePartitionCommitStoreOptions {
   lockWaitMs?: number;
 }
 
-interface PartitionLockOwner {
-  kind: "tradeblocks.market-data.partition-lock-owner";
-  version: 1;
-  token: string;
-  pid: number;
-  hostname: string;
-  bootId: string;
-  createdAtMs: number;
-}
-
-interface PartitionLockTicket {
-  kind: "tradeblocks.market-data.partition-lock-ticket";
-  version: 1;
-  token: string;
-  number: number;
-}
-
 interface PartitionHeadV1 extends PartitionIdentity {
   kind: typeof PARTITION_HEAD_KIND;
   version: typeof PARTITION_HEAD_VERSION;
@@ -164,27 +147,6 @@ export function setPartitionCommitTestFault(
   else partitionCommitTestFaults.delete(store);
 }
 
-function attachPartitionLockCleanupError(primary: unknown, cleanup: unknown): unknown {
-  if (primary instanceof Error) {
-    try {
-      Object.defineProperty(primary, "cleanupError", {
-        value: cleanup,
-        enumerable: false,
-        configurable: true,
-      });
-      return primary;
-    } catch {
-      // A frozen/custom Error cannot carry the attachment; preserve both
-      // failures without discarding the operation error.
-    }
-  }
-  return new AggregateError(
-    [primary, cleanup],
-    "Partition operation failed and its lock claim could not be released",
-    { cause: primary },
-  );
-}
-
 export type PartitionInspection =
   | { status: "absent" }
   | { status: "orphan"; observed: Omit<ExactFileFingerprint, "rows"> }
@@ -208,17 +170,6 @@ export class PartitionFileIntegrityError extends Error {
     this.filePath = filePath;
   }
 }
-
-const TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const CURRENT_HOSTNAME = hostname();
-const CURRENT_BOOT_ID = (() => {
-  try {
-    const value = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    return value.length > 0 ? value : "unavailable";
-  } catch {
-    return "unavailable";
-  }
-})();
 
 function validateIdentity(identity: PartitionIdentity): void {
   validatePartitionIdentity(identity);
@@ -506,15 +457,6 @@ function validateReceipt(receipt: PartitionCommitReceiptV1, identity: PartitionI
   if (receipt.parent !== undefined) parseCanonicalJsonAddress(receipt.parent);
 }
 
-function identityAddress(identity: PartitionIdentity): CanonicalJsonAddress {
-  return addressCanonicalJson({
-    kind: "tradeblocks.market-data.partition-identity",
-    version: 1,
-    dataset: identity.dataset,
-    partition: identity.partition,
-  });
-}
-
 interface OpenRegularFile {
   handle: fs.FileHandle;
   stat: Awaited<ReturnType<fs.FileHandle["stat"]>>;
@@ -697,20 +639,20 @@ export class FilePartitionCommitStore implements PartitionCommitRecorder {
   readonly marketRootDir: string;
   readonly objects: ContentObjectStore;
   readonly provenanceRootDir: string;
-  private readonly staleLockMs: number;
-  private readonly lockWaitMs: number;
+  private readonly staleLockMs: number | undefined;
+  private readonly lockWaitMs: number | undefined;
   private readonly directories = new DurableDirectories();
 
   constructor(marketRootDir: string, options: FilePartitionCommitStoreOptions = {}) {
     this.marketRootDir = marketRootDir;
     this.provenanceRootDir = path.join(marketRootDir, ".provenance");
     this.objects = new ContentObjectStore(this.provenanceRootDir);
-    this.staleLockMs = options.staleLockMs ?? 30_000;
-    this.lockWaitMs = options.lockWaitMs ?? 5_000;
+    this.staleLockMs = options.staleLockMs;
+    this.lockWaitMs = options.lockWaitMs;
   }
 
   private identityDigest(identity: PartitionIdentity): string {
-    return parseCanonicalJsonAddress(identityAddress(identity));
+    return partitionIdentityDigest(identity);
   }
 
   private headPath(identity: PartitionIdentity): string {
@@ -721,11 +663,6 @@ export class FilePartitionCommitStore implements PartitionCommitRecorder {
   private eventIndexDir(identity: PartitionIdentity): string {
     const digest = this.identityDigest(identity);
     return path.join(this.provenanceRootDir, "events", digest.slice(0, 2), digest);
-  }
-
-  private lockRoot(identity: PartitionIdentity): string {
-    const digest = this.identityDigest(identity);
-    return path.join(this.provenanceRootDir, "locks", digest.slice(0, 2), digest);
   }
 
   private targetPath(relativePath: string): string {
@@ -814,280 +751,17 @@ export class FilePartitionCommitStore implements PartitionCommitRecorder {
     }
   }
 
-  private isProcessAlive(pid: number): boolean {
-    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === "EPERM";
-    }
-  }
-
-  private async readCanonicalFile<T>(filePath: string): Promise<T | null> {
-    try {
-      const bytes = await fs.readFile(filePath);
-      const value = JSON.parse(bytes.toString("utf8")) as T;
-      if (!canonicalJsonBytes(value).equals(bytes)) return null;
-      return value;
-    } catch {
-      return null;
-    }
-  }
-
-  private validOwner(owner: PartitionLockOwner | null, token: string): owner is PartitionLockOwner {
-    return Boolean(
-      owner &&
-      owner.kind === "tradeblocks.market-data.partition-lock-owner" &&
-      owner.version === 1 &&
-      owner.token === token &&
-      TOKEN_RE.test(owner.token) &&
-      Number.isSafeInteger(owner.pid) &&
-      owner.pid > 0 &&
-      typeof owner.hostname === "string" &&
-      owner.hostname.length > 0 &&
-      typeof owner.bootId === "string" &&
-      owner.bootId.length > 0 &&
-      Number.isSafeInteger(owner.createdAtMs) &&
-      owner.createdAtMs >= 0,
-    );
-  }
-
-  private validTicket(
-    ticket: PartitionLockTicket | null,
-    token: string,
-  ): ticket is PartitionLockTicket {
-    return Boolean(
-      ticket &&
-      ticket.kind === "tradeblocks.market-data.partition-lock-ticket" &&
-      ticket.version === 1 &&
-      ticket.token === token &&
-      Number.isSafeInteger(ticket.number) &&
-      ticket.number >= 1,
-    );
-  }
-
-  private ownerProvablyDead(owner: PartitionLockOwner): boolean {
-    // A different host is intrinsically ambiguous; never steal it. A different
-    // boot generation on this host is conclusive evidence that the process is
-    // gone. Otherwise use the local PID liveness probe.
-    if (owner.hostname !== CURRENT_HOSTNAME) return false;
-    if (
-      owner.bootId !== "unavailable" &&
-      CURRENT_BOOT_ID !== "unavailable" &&
-      owner.bootId !== CURRENT_BOOT_ID
-    ) {
-      return true;
-    }
-    return !this.isProcessAlive(owner.pid);
-  }
-
-  private async recoverClaim(claimsDir: string, token: string): Promise<boolean> {
-    if (!TOKEN_RE.test(token)) return false;
-    const claimPath = path.join(claimsDir, token);
-    let claimStat: Awaited<ReturnType<typeof fs.stat>>;
-    try {
-      claimStat = await fs.stat(claimPath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-      throw error;
-    }
-    const owner = await this.readCanonicalFile<PartitionLockOwner>(
-      path.join(claimPath, "owner.json"),
-    );
-    const validOwner = this.validOwner(owner, token);
-    // A malformed owner is ambiguous, even when old. Only a complete claim
-    // with conclusive same-host generation/process evidence is recoverable.
-    if (!validOwner) return false;
-    const createdAtMs = owner.createdAtMs;
-    if (Date.now() - createdAtMs < this.staleLockMs) return false;
-    if (!this.ownerProvablyDead(owner)) return false;
-
-    // Claim paths are unique generations and never reused. Recovery therefore
-    // moves only the exact observed token path, never a constant path that a
-    // replacement owner could have acquired (the usual stale-lock ABA race).
-    const quarantineDir = path.join(path.dirname(claimsDir), "quarantine");
-    await this.directories.ensure(quarantineDir);
-    const quarantinePath = path.join(
-      quarantineDir,
-      `${token}-${claimStat.ino}-${Math.floor(claimStat.birthtimeMs)}`,
-    );
-    try {
-      await fs.rename(claimPath, quarantinePath);
-      await syncDirectory(claimsDir);
-      await syncDirectory(quarantineDir);
-      return true;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "ENOENT" || code === "EEXIST" || code === "ENOTEMPTY") return false;
-      throw error;
-    }
-  }
-
-  private async publishClaim(claimsDir: string, token: string): Promise<string> {
-    const owner: PartitionLockOwner = {
-      kind: "tradeblocks.market-data.partition-lock-owner",
-      version: 1,
-      token,
-      pid: process.pid,
-      hostname: CURRENT_HOSTNAME,
-      bootId: CURRENT_BOOT_ID,
-      createdAtMs: Date.now(),
-    };
-    const publishingPath = path.join(claimsDir, `.publishing-${token}`);
-    const claimPath = path.join(claimsDir, token);
-    await fs.mkdir(publishingPath);
-    try {
-      const ownerHandle = await fs.open(path.join(publishingPath, "owner.json"), "wx", 0o444);
-      try {
-        await ownerHandle.writeFile(canonicalJsonBytes(owner));
-        await ownerHandle.sync();
-      } finally {
-        await ownerHandle.close();
-      }
-      await syncDirectory(publishingPath);
-      await fs.rename(publishingPath, claimPath);
-      await syncDirectory(claimsDir);
-      return claimPath;
-    } catch (error) {
-      await fs.rm(publishingPath, { recursive: true, force: true });
-      throw error;
-    }
-  }
-
-  private async assignTicket(claimsDir: string, claimPath: string, token: string): Promise<number> {
-    let maximum = 0;
-    for (const entry of await fs.readdir(claimsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !TOKEN_RE.test(entry.name)) continue;
-      const ticket = await this.readCanonicalFile<PartitionLockTicket>(
-        path.join(claimsDir, entry.name, "ticket.json"),
-      );
-      if (this.validTicket(ticket, entry.name)) maximum = Math.max(maximum, ticket.number);
-    }
-    if (!Number.isSafeInteger(maximum + 1)) throw new Error("Partition lock ticket overflow");
-    const ticket: PartitionLockTicket = {
-      kind: "tradeblocks.market-data.partition-lock-ticket",
-      version: 1,
-      token,
-      number: maximum + 1,
-    };
-    const handle = await fs.open(path.join(claimPath, "ticket.json"), "wx", 0o444);
-    try {
-      await handle.writeFile(canonicalJsonBytes(ticket));
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await syncDirectory(claimPath);
-    return ticket.number;
-  }
-
-  private async releaseClaim(claimsDir: string, claimPath: string, token: string): Promise<void> {
-    await partitionCommitTestFaults.get(this)?.("before-release-claim");
-    const owner = await this.readCanonicalFile<PartitionLockOwner>(
-      path.join(claimPath, "owner.json"),
-    );
-    if (!this.validOwner(owner, token) || owner.pid !== process.pid) {
-      throw new Error(
-        `Refusing to release a partition claim owned by another writer: ${claimPath}`,
-      );
-    }
-    const releasedDir = path.join(path.dirname(claimsDir), "released");
-    await this.directories.ensure(releasedDir);
-    const releasedPath = path.join(releasedDir, token);
-    await fs.rename(claimPath, releasedPath);
-    await syncDirectory(claimsDir);
-    await syncDirectory(releasedDir);
-    await fs.rm(releasedPath, { recursive: true });
-    await syncDirectory(releasedDir);
-  }
-
-  private async withPartitionLock<T>(
+  private withPartitionLock<T>(
     identity: PartitionIdentity,
     operation: () => Promise<T>,
   ): Promise<T> {
     validateIdentity(identity);
-    const lockRoot = this.lockRoot(identity);
-    const claimsDir = path.join(lockRoot, "claims");
-    await this.directories.ensure(claimsDir);
-    const token = randomUUID();
-    const claimPath = await this.publishClaim(claimsDir, token);
-    let ownTicket: number;
-    try {
-      ownTicket = await this.assignTicket(claimsDir, claimPath, token);
-    } catch (error) {
-      try {
-        await this.releaseClaim(claimsDir, claimPath, token);
-      } catch (cleanupError) {
-        throw attachPartitionLockCleanupError(error, cleanupError);
-      }
-      throw error;
-    }
-    const deadline = Date.now() + this.lockWaitMs;
-    let acquired = false;
-
-    let operationFailed = false;
-    let operationError: unknown;
-    try {
-      while (Date.now() <= deadline) {
-        let blocked = false;
-        const entries = await fs.readdir(claimsDir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isDirectory() || entry.name === token) continue;
-          if (!TOKEN_RE.test(entry.name)) {
-            if (!entry.name.startsWith(".publishing-")) blocked = true;
-            continue;
-          }
-          const otherPath = path.join(claimsDir, entry.name);
-          const owner = await this.readCanonicalFile<PartitionLockOwner>(
-            path.join(otherPath, "owner.json"),
-          );
-          if (!this.validOwner(owner, entry.name)) {
-            blocked = true;
-            continue;
-          }
-          const ticket = await this.readCanonicalFile<PartitionLockTicket>(
-            path.join(otherPath, "ticket.json"),
-          );
-          if (!this.validTicket(ticket, entry.name)) {
-            // A missing ticket is a valid interrupted-intent state and may be
-            // recovered only with a valid, provably dead owner. Malformed
-            // ticket bytes are ambiguous and permanently fail closed.
-            try {
-              await fs.stat(path.join(otherPath, "ticket.json"));
-              blocked = true;
-            } catch (error) {
-              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-              if (!(await this.recoverClaim(claimsDir, entry.name))) blocked = true;
-            }
-            continue;
-          }
-          if (ticket.number < ownTicket || (ticket.number === ownTicket && entry.name < token)) {
-            if (!(await this.recoverClaim(claimsDir, entry.name))) blocked = true;
-          }
-        }
-        if (!blocked) {
-          acquired = true;
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      if (!acquired) throw new Error(`Timed out acquiring partition lock: ${lockRoot}`);
-      return await operation();
-    } catch (error) {
-      operationFailed = true;
-      operationError = error;
-      throw error;
-    } finally {
-      try {
-        await this.releaseClaim(claimsDir, claimPath, token);
-      } catch (cleanupError) {
-        if (operationFailed) {
-          throw attachPartitionLockCleanupError(operationError, cleanupError);
-        }
-        throw cleanupError;
-      }
-    }
+    return withPartitionLock(this.marketRootDir, identity, operation, {
+      staleLockMs: this.staleLockMs,
+      lockWaitMs: this.lockWaitMs,
+      directories: this.directories,
+      beforeRelease: () => partitionCommitTestFaults.get(this)?.("before-release-claim"),
+    });
   }
 
   private async readIndexedEvent(
