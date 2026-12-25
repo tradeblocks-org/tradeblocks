@@ -15,6 +15,7 @@ import { handleDecomposeGreeks } from "./exit-analysis.ts";
 import type { FactorContribution } from "../utils/greeks-decomposition.ts";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createToolOutput } from "../utils/output-formatter.ts";
+import { CoalescedQuoteReads } from "../market/stores/coalesced-quote-reads.ts";
 import type { MarketStores } from "../market/stores/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -187,6 +188,7 @@ export async function handleGetGreeksAttribution(
   baseDir: string,
   stores: MarketStores,
   injectedConn?: import("@duckdb/node-api").DuckDBConnection,
+  signal?: AbortSignal,
 ): Promise<AttributionSummaryResult | AttributionInstanceResult> {
   const { block_id, mode, trade_index, detailed, strategy } = params;
   if (mode === "summary" && trade_index != null) {
@@ -203,7 +205,7 @@ export async function handleGetGreeksAttribution(
     return handleInstanceMode(block_id, trade_index, detailed, baseDir, stores, injectedConn);
   }
 
-  return handleSummaryMode(block_id, detailed, strategy, baseDir, stores, injectedConn);
+  return handleSummaryMode(block_id, detailed, strategy, baseDir, stores, injectedConn, signal);
 }
 
 async function handleSummaryMode(
@@ -213,6 +215,7 @@ async function handleSummaryMode(
   baseDir: string,
   stores: MarketStores,
   injectedConn?: import("@duckdb/node-api").DuckDBConnection,
+  signal?: AbortSignal,
 ): Promise<AttributionSummaryResult> {
   const conn = injectedConn ?? (await getConnection(baseDir));
 
@@ -253,15 +256,23 @@ async function handleSummaryMode(
   let actualTotalPnl = 0;
   let markTotalPnl = 0;
 
-  // Process trades in concurrent batches for performance.
-  // DuckDB supports concurrent reads; the replay engine is I/O-bound (bar cache lookups).
+  // Nearly all of the time goes into reading option quotes, and trades held over
+  // the same days need the same day files. The trades of a batch run side by side
+  // and their quote reads are merged.
   const BATCH_SIZE = 10;
+  const reads = new CoalescedQuoteReads(stores.quote);
+  const batchStores: MarketStores = { ...stores, quote: reads.quote };
   for (let batch = 0; batch < totalTrades; batch += BATCH_SIZE) {
+    // Aborted when the client cancels the call or closes the connection: a long
+    // block would otherwise keep the server busy for a result nobody reads.
+    if (signal?.aborted) {
+      throw new Error(`cancelled by the client after ${batch} of ${totalTrades} trades`);
+    }
     const batchEnd = Math.min(batch + BATCH_SIZE, totalTrades);
-    const promises = [];
+    const tasks: (() => Promise<void>)[] = [];
     for (let i = batch; i < batchEnd; i++) {
       const trade = selectedTrades[i];
-      promises.push(
+      tasks.push(() =>
         handleDecomposeGreeks(
           {
             block_id,
@@ -270,7 +281,7 @@ async function handleSummaryMode(
             multiplier: 100,
           },
           baseDir,
-          stores,
+          batchStores,
           injectedConn,
         )
           .then((result) => {
@@ -293,7 +304,7 @@ async function handleSummaryMode(
           }),
       );
     }
-    await Promise.allSettled(promises);
+    await reads.runAll(tasks);
   }
 
   if (decomposed === 0) {
@@ -520,9 +531,15 @@ export function registerGreeksAttributionTools(
         "Instance mode: per-bar (minute) Greek P&L time-series for a single trade, each step labelled with its bar timestamp.",
       inputSchema: getGreeksAttributionSchema,
     },
-    async (params) => {
+    async (params, extra) => {
       try {
-        const result = await handleGetGreeksAttribution(params, baseDir, stores);
+        const result = await handleGetGreeksAttribution(
+          params,
+          baseDir,
+          stores,
+          undefined,
+          extra?.signal,
+        );
 
         const isSummary = !("steps" in result);
         const summary = isSummary
