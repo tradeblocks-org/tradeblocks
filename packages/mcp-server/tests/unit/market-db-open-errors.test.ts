@@ -9,9 +9,11 @@ import { join } from "path";
 import { DuckDBInstance } from "@duckdb/node-api";
 import {
   closeConnection,
+  getConnection,
   getReadOnlyConnection,
   openMarketOnlyConnection,
 } from "../../src/db/connection.ts";
+import { attachBacktestsDb } from "../../src/db/backtest-schemas.ts";
 
 async function makeDb(path: string): Promise<void> {
   const instance = await DuckDBInstance.create(path);
@@ -112,5 +114,111 @@ describe.each(["read_write", "read_only"] as const)("market.duckdb open errors, 
     expect(aside).toHaveLength(1);
     expect(fs.readFileSync(join(dataDir, aside[0])).equals(damaged)).toBe(true);
     expect(files()).toContain("market.duckdb");
+  });
+});
+
+describe("backtests.duckdb and analytics.duckdb open errors", () => {
+  let root: string;
+  let dir: string;
+  const savedEnv = process.env.MARKET_DB_PATH;
+
+  beforeEach(() => {
+    delete process.env.MARKET_DB_PATH;
+    root = fs.mkdtempSync(join(tmpdir(), "side-open-"));
+    dir = join(root, "corrupt Invalid cannot open");
+    fs.mkdirSync(dir);
+    jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    await closeConnection();
+    jest.restoreAllMocks();
+    if (savedEnv === undefined) delete process.env.MARKET_DB_PATH;
+    else process.env.MARKET_DB_PATH = savedEnv;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  async function attachBacktests(mode: "read_write" | "read_only"): Promise<void> {
+    const instance = await DuckDBInstance.create(":memory:");
+    const conn = await instance.connect();
+    try {
+      await attachBacktestsDb(conn, join(dir, "backtests.duckdb"), mode);
+    } finally {
+      conn.closeSync();
+      instance.closeSync();
+    }
+  }
+
+  it.each(["read_write", "read_only"] as const)(
+    "keeps a backtests file that is not a database, %s",
+    async (mode) => {
+      const file = join(dir, "backtests.duckdb");
+      fs.writeFileSync(file, Buffer.alloc(50_000, 7));
+      await expect(attachBacktests(mode)).rejects.toThrow(/not a valid DuckDB database file/);
+      expect(fs.readdirSync(dir)).toEqual(["backtests.duckdb"]);
+      expect(fs.statSync(file).size).toBe(50_000);
+    },
+  );
+
+  it("keeps a damaged backtests file in read-only mode", async () => {
+    const file = join(dir, "backtests.duckdb");
+    await makeDb(file);
+    damage(file);
+    await expect(attachBacktests("read_only")).rejects.toThrow(/computed checksum/);
+    expect(fs.readdirSync(dir)).toEqual(["backtests.duckdb"]);
+  });
+
+  it("sets a damaged backtests file and its WAL aside in read-write mode", async () => {
+    const file = join(dir, "backtests.duckdb");
+    await makeDb(file);
+    damage(file);
+    fs.writeFileSync(`${file}.wal`, "old wal");
+    const damaged = fs.readFileSync(file);
+    await attachBacktests("read_write");
+    const aside = fs.readdirSync(dir).find((name) => /damaged-[0-9TZ-]+$/.test(name))!;
+    expect(fs.readFileSync(join(dir, aside)).equals(damaged)).toBe(true);
+    expect(fs.readFileSync(join(dir, `${aside}.wal`), "utf8")).toBe("old wal");
+  });
+
+  // A folder already sitting at the WAL's new name makes that rename fail.
+  it("puts the database back when its WAL cannot be moved", async () => {
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "setTimeout"] });
+    jest.setSystemTime(new Date("2026-01-02T03:04:05.006Z"));
+    try {
+      const file = join(dir, "backtests.duckdb");
+      await makeDb(file);
+      damage(file);
+      fs.writeFileSync(`${file}.wal`, "old wal");
+      const damaged = fs.readFileSync(file);
+      const blocker = `${file}.damaged-2026-01-02T03-04-05-006Z.wal`;
+      fs.mkdirSync(blocker);
+      await expect(attachBacktests("read_write")).rejects.toThrow(/WAL could not be moved/);
+      expect(fs.readFileSync(file).equals(damaged)).toBe(true);
+      expect(fs.readFileSync(`${file}.wal`, "utf8")).toBe("old wal");
+      expect(fs.readdirSync(dir)).toHaveLength(3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("advises moving a damaged analytics database aside, not deleting it", async () => {
+    const file = join(dir, "analytics.duckdb");
+    await makeDb(file);
+    damage(file);
+    const damaged = fs.readFileSync(file);
+    await expect(getConnection(dir)).rejects.toThrow(
+      /analytics\.duckdb is damaged\. Move it aside/,
+    );
+    expect(fs.readFileSync(file).equals(damaged)).toBe(true);
+  });
+
+  it("does not blame analytics.duckdb for a market database error", async () => {
+    fs.writeFileSync(join(dir, "market.duckdb"), Buffer.alloc(50_000, 7));
+    const error = await getConnection(dir).then(
+      () => null,
+      (failure: Error) => failure.message,
+    );
+    expect(error).toMatch(/Failed to attach market\.duckdb/);
+    expect(error).not.toMatch(/damaged|corrupted|delete/);
   });
 });

@@ -95,8 +95,8 @@
  */
 
 import { DuckDBInstance, DuckDBConnection } from "@duckdb/node-api";
+import { attachDatabase, isDamagedDatabaseError } from "./attach-database.ts";
 import { execFile } from "child_process";
-import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import { promisify } from "util";
@@ -370,44 +370,16 @@ function resolveMarketDbPath(dataDir: string): string {
   return path.join(dataDir, "market.duckdb");
 }
 
-// Anchored at the start: DuckDB repeats the file's path in its messages, so a
-// word found anywhere in the text proves nothing about the file.
-const DAMAGED_DATABASE = /^(?:Error: )?IO Error: Corrupt database file: computed checksum /;
-
 /**
- * ATTACH market.duckdb to an existing connection.
- *
- * Creates the parent directory if needed. The file is never deleted. In
- * read-write mode a file that fails DuckDB's block checksum is renamed aside and
- * a new one is created; every other ATTACH error is thrown and the file stays.
+ * ATTACH market.duckdb to an existing connection. Never deletes the file; see
+ * `attachDatabase` for what happens on an error.
  */
 async function attachMarketDb(
   conn: DuckDBConnection,
   marketDbPath: string,
   mode: "read_write" | "read_only",
 ): Promise<void> {
-  await fs.mkdir(path.dirname(marketDbPath), { recursive: true });
-  const readOnlyClause = mode === "read_only" ? " (READ_ONLY)" : "";
-  const escapedPath = marketDbPath.replace(/'/g, "''");
-  try {
-    await conn.run(`ATTACH '${escapedPath}' AS market${readOnlyClause}`);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (mode !== "read_write" || !DAMAGED_DATABASE.test(msg)) {
-      throw new Error(`Failed to attach market.duckdb at ${marketDbPath}: ${msg}`);
-    }
-    const aside = `${marketDbPath}.damaged-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-    await fs.rename(marketDbPath, aside);
-    try {
-      await fs.rename(`${marketDbPath}.wal`, `${aside}.wal`);
-    } catch (walError) {
-      if ((walError as NodeJS.ErrnoException).code !== "ENOENT") throw walError;
-    }
-    console.error(
-      `market.duckdb at ${marketDbPath} is damaged. Kept as ${aside}; creating a new one.`,
-    );
-    await conn.run(`ATTACH '${escapedPath}' AS market`);
-  }
+  await attachDatabase(conn, marketDbPath, "market", mode);
 }
 
 /**
@@ -422,6 +394,25 @@ async function detachMarketDb(conn: DuckDBConnection): Promise<void> {
   }
 }
 
+/**
+ * Open analytics.duckdb. Damage is reported only from here: an error raised later
+ * may come from an attached database.
+ */
+async function createAnalyticsInstance(
+  dbPath: string,
+  options: Record<string, string>,
+): Promise<DuckDBInstance> {
+  try {
+    return await DuckDBInstance.create(dbPath, options);
+  } catch (error) {
+    if (!isDamagedDatabaseError(error)) throw error;
+    throw new Error(
+      `The DuckDB database at ${dbPath} is damaged. Move it aside and keep it ` +
+        `(do not delete it), then restart. Original error: ${(error as Error).message}`,
+    );
+  }
+}
+
 async function openReadWriteConnection(
   dbPath: string,
   threads: string,
@@ -430,7 +421,7 @@ async function openReadWriteConnection(
   // enable_external_access must be "true" at instance creation to allow ATTACH of local files.
   // DuckDB 1.4+ blocks all filesystem operations (including local ATTACH) when set to "false"
   // at the instance level. After ATTACH, we lock it down via SET to prevent remote HTTP access.
-  instance = await DuckDBInstance.create(dbPath, {
+  instance = await createAnalyticsInstance(dbPath, {
     threads,
     memory_limit: memoryLimit,
     enable_external_access: "true",
@@ -518,7 +509,7 @@ async function openReadOnlyConnection(
   // enable_external_access must be "true" at instance creation to allow ATTACH.
   // We do NOT call SET enable_external_access = false because it also blocks local
   // file ATTACH operations, not just HTTP. See openReadWriteConnection for details.
-  instance = await DuckDBInstance.create(dbPath, {
+  instance = await createAnalyticsInstance(dbPath, {
     threads,
     memory_limit: memoryLimit,
     enable_external_access: "true",
@@ -629,19 +620,6 @@ async function openConnectionUnshared(dataDir: string): Promise<DuckDBConnection
 
     // Reset state on failure
     resetConnectionState();
-
-    // Check for corruption indicators
-    if (
-      errorMessage.includes("corrupt") ||
-      errorMessage.includes("Invalid") ||
-      errorMessage.includes("cannot open")
-    ) {
-      throw new Error(
-        `DuckDB database appears corrupted at ${dbPath}. ` +
-          `Please delete the file manually and restart. ` +
-          `Original error: ${errorMessage}`,
-      );
-    }
 
     throw new Error(`Failed to initialize DuckDB at ${dbPath}: ${errorMessage}`);
   }
