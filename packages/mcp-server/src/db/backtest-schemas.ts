@@ -17,8 +17,7 @@
  */
 
 import type { DuckDBConnection } from "@duckdb/node-api";
-import * as fs from "node:fs/promises";
-import * as path from "node:path";
+import { attachDatabase } from "./attach-database.ts";
 
 /** Sentinel block_id for strategy definitions that are templates (no live block).
  *  DuckDB does not support ALTER COLUMN ... DROP NOT NULL, so we use this sentinel
@@ -27,42 +26,15 @@ import * as path from "node:path";
 export const TEMPLATE_BLOCK_ID = "_template";
 
 /**
- * ATTACH backtests.duckdb to an existing connection.
- *
- * Creates the parent directory if needed. Auto-recreates backtests.duckdb on
- * corruption (backtest data is re-runnable from strategy definitions).
- *
- * Hard fails on any non-corruption ATTACH error.
+ * ATTACH backtests.duckdb to an existing connection. Never deletes the file; see
+ * `attachDatabase` for what happens on an error.
  */
 export async function attachBacktestsDb(
   conn: DuckDBConnection,
   backtestsDbPath: string,
   mode: "read_write" | "read_only",
 ): Promise<void> {
-  await fs.mkdir(path.dirname(backtestsDbPath), { recursive: true });
-  const readOnlyClause = mode === "read_only" ? " (READ_ONLY)" : "";
-  try {
-    await conn.run(`ATTACH '${backtestsDbPath}' AS backtests${readOnlyClause}`);
-  } catch (error) {
-    const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes("corrupt") || msg.includes("Invalid") || msg.includes("cannot open")) {
-      console.error(`backtests.duckdb appears corrupted at ${backtestsDbPath}. Recreating.`);
-      try {
-        await fs.unlink(backtestsDbPath);
-      } catch {
-        /* file may not exist */
-      }
-      // Also try removing WAL file
-      try {
-        await fs.unlink(backtestsDbPath + ".wal");
-      } catch {
-        /* ignore */
-      }
-      await conn.run(`ATTACH '${backtestsDbPath}' AS backtests${readOnlyClause}`);
-    } else {
-      throw new Error(`Failed to attach backtests.duckdb at ${backtestsDbPath}: ${msg}`);
-    }
-  }
+  await attachDatabase(conn, backtestsDbPath, "backtests", mode);
 }
 
 /**
