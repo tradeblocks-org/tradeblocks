@@ -16,19 +16,42 @@ export function isDamagedDatabaseError(error: unknown): boolean {
   return DAMAGED_DATABASE.test(String(message));
 }
 
-/** Rename a damaged database and its WAL, both or neither. Returns the new path. */
-async function setAside(dbPath: string): Promise<string> {
+/**
+ * Rename a damaged database and its WAL, both or neither. Returns the new path.
+ * The WAL goes first: a crash in between must not leave it where a new database
+ * would be created, because DuckDB deletes a WAL it finds without its database.
+ * Exported, with `rename` replaceable, for tests.
+ */
+export async function setAside(dbPath: string, rename = fs.rename): Promise<string> {
   const aside = `${dbPath}.damaged-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-  await fs.rename(dbPath, aside);
+  const wal = `${dbPath}.wal`;
+  const asideWal = `${aside}.wal`;
+  let movedWal = true;
   try {
-    await fs.rename(`${dbPath}.wal`, `${aside}.wal`);
+    await rename(wal, asideWal);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return aside;
-    // A new database must not be created beside the old WAL.
-    await fs.rename(aside, dbPath);
-    throw new Error(
-      `${dbPath} is damaged, but its WAL could not be moved, so both files were left in place: ${String(error)}`,
-    );
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error(
+        `${dbPath} is damaged, but its WAL could not be moved, so both files were left in place: ${String(error)}`,
+      );
+    }
+    movedWal = false;
+  }
+  try {
+    await rename(dbPath, aside);
+  } catch (error) {
+    const failed = `${dbPath} is damaged, but it could not be moved: ${String(error)}.`;
+    if (!movedWal) throw new Error(`${failed} It was left in place.`);
+    try {
+      await rename(asideWal, wal);
+    } catch (restoreError) {
+      throw new Error(
+        `${failed} Its WAL could not be moved back either: ${String(restoreError)}. ` +
+          `The database is at ${dbPath} and its WAL is at ${asideWal}. Keep both, and put the ` +
+          `WAL back at ${wal} before opening the database.`,
+      );
+    }
+    throw new Error(`${failed} Both files were left in place.`);
   }
   return aside;
 }

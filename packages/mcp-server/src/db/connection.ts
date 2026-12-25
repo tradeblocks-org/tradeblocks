@@ -407,8 +407,9 @@ async function createAnalyticsInstance(
   } catch (error) {
     if (!isDamagedDatabaseError(error)) throw error;
     throw new Error(
-      `The DuckDB database at ${dbPath} is damaged. Move it aside and keep it ` +
-        `(do not delete it), then restart. Original error: ${(error as Error).message}`,
+      `The DuckDB database at ${dbPath} is damaged. Move it aside, together with ` +
+        `${dbPath}.wal if that exists, and keep both (do not delete them), then restart. ` +
+        `Original error: ${(error as Error).message}`,
     );
   }
 }
