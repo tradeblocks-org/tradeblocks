@@ -34,6 +34,7 @@ import { createToolOutput } from "../utils/output-formatter.ts";
 import { parseCsvToBars, parseDatabaseRowsToBars } from "../utils/market-importer.ts";
 import { normalizeTicker } from "../utils/ticker.ts";
 import type { MarketStores } from "../market/stores/index.ts";
+import { NoMarketDataError } from "../market/stores/spot-store.ts";
 import type { BarRow } from "../market/stores/types.ts";
 import {
   diffDailyOhlc,
@@ -98,7 +99,13 @@ async function writeBarsAndEnrich(
   enrichment: ImportEnrichmentReport | null;
   refusals: string[];
 }> {
-  const before = skip ? null : await snapshotDailyOhlc(stores, ticker, minDate, maxDate);
+  const before = skip
+    ? null
+    : await snapshotDailyOhlc(stores, ticker, minDate, maxDate).catch((error: unknown) => {
+        // The first import into an empty folder: every session is new.
+        if (error instanceof NoMarketDataError) return new Map<string, never>();
+        throw error;
+      });
 
   let rowsWritten = 0;
   const refusals: string[] = [];

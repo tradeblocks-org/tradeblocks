@@ -244,7 +244,8 @@ export class ParquetChainStore extends ChainStore {
         if (current !== null && next.contracts < current.contracts * MIN_CHAIN_FRACTION) {
           throw refuseAll(
             `stored chain kept: the new one has ${next.contracts} distinct contracts, ` +
-              `the stored one ${current.contracts}`,
+              `the stored one ${current.contracts}; if the smaller chain is intended, ` +
+              `move ${file} aside first`,
           );
         }
 

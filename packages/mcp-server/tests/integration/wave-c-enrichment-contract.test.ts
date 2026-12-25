@@ -203,7 +203,8 @@ describe("stores.enriched.compute — Tier 1/2/3 output shape", () => {
     // No VIX data seeded — computeContext should iterate VIX/VIX9D/VIX3M and
     // skip each (per ParquetEnrichedStore.computeContext doc: "If a ticker has
     // no daily data yet, runEnrichment returns a skipped Tier 1 status and skips
-    // Tier 2 — safe no-op.")
+    // Tier 2 — safe no-op.") Another ticker is stored: an empty data folder is an error.
+    await stores.spot.writeBars("QQQ", "2025-01-06", makeBars("QQQ", "2025-01-06"));
     await createMarketParquetViews(fixture.ctx.conn, fixture.ctx.dataDir);
     await stores.enriched.computeContext("2025-01-02", "2025-01-31");
     // No exception. Watermarks remain unset.

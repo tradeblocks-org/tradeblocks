@@ -126,14 +126,15 @@ describe.each([
     ).toEqual([[6n]]);
     await refreshViews(fixture);
 
-    const cov = await store.getCoverage("SPX", "2025-01-01", "2025-01-31");
+    const cov = await store.getCoverage("SPX", "2025-01-06", "2025-01-08");
     expect(cov.earliest).toBe("2025-01-06");
     expect(cov.latest).toBe("2025-01-07");
     expect(cov.totalDates).toBe(2);
-    expect(cov.missingDates).toEqual([]);
+    expect(cov.missingDates).toEqual(["2025-01-08"]);
   });
 
   it("getCoverage on underlying with no rows returns empty report", async () => {
+    await store.writeQuotes("SPX", "2025-01-06", makeQuotes(SPX_CALL, "2025-01-06"));
     await refreshViews(fixture);
     const cov = await store.getCoverage("QQQ", "2025-01-01", "2025-01-31");
     expect(cov.earliest).toBeNull();

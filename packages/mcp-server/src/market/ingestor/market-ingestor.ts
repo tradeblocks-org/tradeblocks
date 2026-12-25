@@ -1,5 +1,6 @@
 import type { MarketStores } from "../stores/index.ts";
 import { isKnownNonTradingDay, isKnownTradingDay } from "../stores/coverage.ts";
+import { NoMarketDataError } from "../stores/spot-store.ts";
 import type { MarketDataProvider, BarRow, MinuteQuote } from "../../utils/market-provider.ts";
 import { getProvider } from "../../utils/market-provider.ts";
 import { MassiveProvider } from "../../utils/providers/massive.ts";
@@ -153,6 +154,15 @@ const TIMESPAN_MINUTES: Readonly<Record<string, number>> = {
   "1h": 60,
   "1d": 1440,
 };
+
+/** A later failure must not hide what was refused before it in the same run. */
+function withEarlierRefusals(error: unknown, refusals: readonly string[]): unknown {
+  if (refusals.length === 0) return error;
+  return new Error(
+    `${providerErrorMessage(error)}; refused before that: ${describeRefusals(refusals)}`,
+    { cause: error },
+  );
+}
 
 function withRefusals(
   result: IngestResult,
@@ -352,7 +362,7 @@ export class MarketIngestor {
           assetClass,
         );
         if (mapped) return withRefusals(mapped, refusals);
-        throw error;
+        throw withEarlierRefusals(error, refusals);
       }
 
       if (bars.length === 0) continue;
@@ -653,7 +663,11 @@ export class MarketIngestor {
 
     const [contracts, underlyingBars] = await Promise.all([
       this.deps.stores.chain.readChain(underlying, date),
-      this.deps.stores.spot.readBars(underlying, date, date),
+      this.deps.stores.spot.readBars(underlying, date, date).catch((error: unknown) => {
+        // The first quote import into an empty folder has no prices to read yet.
+        if (error instanceof NoMarketDataError) return [];
+        throw error;
+      }),
     ]);
 
     const contractByTicker = new Map(
@@ -774,7 +788,7 @@ export class MarketIngestor {
           }
         } catch (error) {
           const mapped = this.mapProviderFailure(provider, "quotes", ticker, error, "option");
-          if (!mapped) throw error;
+          if (!mapped) throw withEarlierRefusals(error, refusals);
           stopped = mapped;
           break;
         }
@@ -861,7 +875,9 @@ export class MarketIngestor {
           date,
           refusals,
           onProgress,
-        );
+        ).catch((error: unknown) => {
+          throw withEarlierRefusals(error, refusals);
+        });
         if (drain.rowsWritten > 0) {
           totalRows += drain.rowsWritten;
           if (!minDate || date < minDate) minDate = date;
@@ -1293,7 +1309,7 @@ export class MarketIngestor {
             assetClass,
           );
           if (mapped) return withRefusals(mapped, refusals, CHAIN_REFUSED);
-          throw error;
+          throw withEarlierRefusals(error, refusals);
         }
 
         // An empty answer goes to the store too, which refuses it on a trading day.
@@ -1564,7 +1580,14 @@ export class MarketIngestor {
 
   async computeVixContext(opts: ComputeVixContextOptions): Promise<IngestResult> {
     // Pure read-from-cache + compute + write. No provider call.
-    await this.exclusive(() => this.deps.stores.enriched.computeContext(opts.from, opts.to));
+    try {
+      await this.exclusive(() => this.deps.stores.enriched.computeContext(opts.from, opts.to));
+    } catch (error) {
+      // Reported, not thrown: a refresh whose price downloads all failed on a new
+      // installation must still return those errors.
+      if (!(error instanceof NoMarketDataError)) throw error;
+      return { status: "error", rowsWritten: 0, error: error.message };
+    }
     return {
       status: "ok",
       rowsWritten: 0,

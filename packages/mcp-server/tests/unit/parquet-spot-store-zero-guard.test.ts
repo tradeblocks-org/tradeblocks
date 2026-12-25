@@ -68,6 +68,8 @@ describe("ParquetSpotStore writeBars zero/weekend guard", () => {
   beforeEach(async () => {
     fixture = await buildStoreFixture({ parquetMode: true });
     store = new ParquetSpotStore(fixture.ctx);
+    // Another ticker is stored: reading an empty data folder is an error.
+    await store.writeBars("QQQ", "2025-01-06", [validBar("09:30", 400)]);
   });
 
   afterEach(() => {

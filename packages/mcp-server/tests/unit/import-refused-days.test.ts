@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { StoredDataKeptError } from "../../src/db/parquet-writer.ts";
 import type { MarketStores } from "../../src/market/stores/index.ts";
+import { NoMarketDataError } from "../../src/market/stores/spot-store.ts";
 import type { BarRow } from "../../src/market/stores/types.ts";
 import { importFlatFileDay, importIndexBars } from "../../src/utils/flatfile-importer.ts";
 import { importMarketCsvFile } from "../../src/utils/market-importer.ts";
@@ -104,6 +105,18 @@ describe("imports with a refused day", () => {
       /1 of 2 dates had refused data, 1 bars saved.*1999-01-04/,
     );
     expect(writeBars.mock.calls.map(([, date]) => date)).toEqual(DAYS);
+  });
+
+  it("importIndexBars runs as the first import into an empty folder", async () => {
+    writeFlatFile(DAYS[1]);
+    const { stores, writeBars } = refusingStore("never");
+    stores.spot.getCoverage = async () => {
+      throw new NoMarketDataError("No market data at all");
+    };
+    await expect(importIndexBars(DAYS[1], DAYS[1], ["SPX"], stores)).resolves.toMatchObject({
+      totalImported: 1,
+    });
+    expect(writeBars).toHaveBeenCalledTimes(1);
   });
 
   it("importFlatFileDay reports the refusal as the day's error", async () => {
