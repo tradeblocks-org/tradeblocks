@@ -374,7 +374,9 @@ export async function handleReplayTrade(
   for (const [underlying, occs] of byUnderlying) {
     let result: Map<string, QuoteRow[]>;
     try {
-      result = await stores.quote.readQuotes([...occs], open_date!, close_date!);
+      // The replay solves its own greeks from bid and ask. One stored greek is
+      // read only because it brings the provenance columns quoteMinuteTiming needs.
+      result = await stores.quote.readQuotes([...occs], open_date!, close_date!, ["iv"]);
     } catch (error) {
       throw new Error(
         `Replay unavailable: reading ${underlying} option quotes for ${[...occs].join(", ")} ` +

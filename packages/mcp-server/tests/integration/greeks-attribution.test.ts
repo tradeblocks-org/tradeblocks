@@ -207,6 +207,34 @@ describe("get_greeks_attribution integration", () => {
     expect(summary.attribution.some((entry) => entry.pct_of_gross !== undefined)).toBe(true);
   });
 
+  test("summary mode stops between batches once the client has cancelled the call", async () => {
+    await conn.run(`
+      INSERT INTO trades.trade_data
+        (block_id, date_opened, date_closed, strategy, legs, premium, num_contracts, pl, ticker)
+      SELECT 'test-block', DATE '2025-01-17', DATE '2025-01-17', 'calendar', 'SPY 470C', 500.0, 1, 250.0, 'SPY'
+      FROM range(11)
+    `);
+    await seedSpyUnderlying(SPY_UNDERLYING_DAY1_BARS);
+    await seedOptionQuotes("SPY250117C00470000", "SPY", SPY_470C_BARS);
+    const client = new AbortController();
+    const reads = jest.spyOn(stores.quote, "readQuotes").mockImplementation(async () => {
+      client.abort();
+      return new Map();
+    });
+
+    await expect(
+      handleGetGreeksAttribution(
+        { block_id: "test-block", mode: "summary", detailed: false },
+        dataDir,
+        stores,
+        conn,
+        client.signal,
+      ),
+    ).rejects.toThrow("cancelled by the client after 10 of 11 trades");
+    // The ten trades of the first batch share one read; the eleventh is never started.
+    expect(reads).toHaveBeenCalledTimes(1);
+  });
+
   test("instance mode labels each step with its replay bar timestamp", async () => {
     await conn.run(`
       INSERT INTO trades.trade_data
