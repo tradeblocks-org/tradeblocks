@@ -370,13 +370,16 @@ function resolveMarketDbPath(dataDir: string): string {
   return path.join(dataDir, "market.duckdb");
 }
 
+// Anchored at the start: DuckDB repeats the file's path in its messages, so a
+// word found anywhere in the text proves nothing about the file.
+const DAMAGED_DATABASE = /^(?:Error: )?IO Error: Corrupt database file: computed checksum /;
+
 /**
  * ATTACH market.duckdb to an existing connection.
  *
- * Creates the parent directory if needed. Auto-recreates market.duckdb on
- * corruption (market data is re-importable from source CSVs).
- *
- * Hard fails on any non-corruption ATTACH error — market access is required.
+ * Creates the parent directory if needed. The file is never deleted. In
+ * read-write mode a file that fails DuckDB's block checksum is renamed aside and
+ * a new one is created; every other ATTACH error is thrown and the file stays.
  */
 async function attachMarketDb(
   conn: DuckDBConnection,
@@ -390,23 +393,20 @@ async function attachMarketDb(
     await conn.run(`ATTACH '${escapedPath}' AS market${readOnlyClause}`);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    if (msg.includes("corrupt") || msg.includes("Invalid") || msg.includes("cannot open")) {
-      console.error(`market.duckdb appears corrupted at ${marketDbPath}. Recreating.`);
-      try {
-        await fs.unlink(marketDbPath);
-      } catch {
-        /* file may not exist */
-      }
-      // Also try removing WAL file
-      try {
-        await fs.unlink(marketDbPath + ".wal");
-      } catch {
-        /* ignore */
-      }
-      await conn.run(`ATTACH '${escapedPath}' AS market${readOnlyClause}`);
-    } else {
+    if (mode !== "read_write" || !DAMAGED_DATABASE.test(msg)) {
       throw new Error(`Failed to attach market.duckdb at ${marketDbPath}: ${msg}`);
     }
+    const aside = `${marketDbPath}.damaged-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+    await fs.rename(marketDbPath, aside);
+    try {
+      await fs.rename(`${marketDbPath}.wal`, `${aside}.wal`);
+    } catch (walError) {
+      if ((walError as NodeJS.ErrnoException).code !== "ENOENT") throw walError;
+    }
+    console.error(
+      `market.duckdb at ${marketDbPath} is damaged. Kept as ${aside}; creating a new one.`,
+    );
+    await conn.run(`ATTACH '${escapedPath}' AS market`);
   }
 }
 
