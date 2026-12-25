@@ -22,7 +22,8 @@ export type IngestStatus = "ok" | "partial" | "skipped" | "unsupported" | "error
  *                           fraction (where attemptedRows =
  *                           missingUnderlyingRows + computedRows — only rows
  *                           that reached the underlying-lookup branch) that
- *                           tripped COVERAGE_GAP_THRESHOLD.
+ *                           tripped COVERAGE_GAP_THRESHOLD. On an early-close
+ *                           day, unpriced rows after the close are not counted.
  *   - `"compute_failure"` — the underlying-price lookup succeeded but
  *                           black-scholes math failed for most of the
  *                           compute-mode rows (zero/negative option price,
