@@ -33,6 +33,19 @@ export function closedEarly(date: string): boolean {
   }
 }
 
+/**
+ * For imports: whether `date` is known to have closed early. A date the calendar
+ * does not cover counts as a full day, which is the stricter reading there.
+ */
+export function knownEarlyClose(date: string): boolean {
+  try {
+    return isEarlyCloseSessionV2(date);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return false;
+  }
+}
+
 /** The rows quoted up to each session's close. Full days keep every row. */
 export function quotesUntilClose(rows: QuoteRow[]): QuoteRow[] {
   const early = new Map<string, boolean>();

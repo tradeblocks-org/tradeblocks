@@ -7,6 +7,7 @@ import { MassiveProvider } from "../../utils/providers/massive.ts";
 import { ThetaDataProvider } from "../../utils/providers/thetadata.ts";
 import { extractRoot } from "../tickers/resolver.ts";
 import { validateImportSelect } from "../../tools/sql.ts";
+import { EARLY_CLOSE_TIME, knownEarlyClose } from "../../utils/early-close.ts";
 import type {
   IngestBarsOptions,
   IngestQuotesOptions,
@@ -67,6 +68,9 @@ const PENDING_QUOTE_FLUSH_ROW_THRESHOLD = 32_768;
 // remaining 40% all fail underlying lookup on a partial-day spot outage — a
 // `missing/visited` ratio of 0.4 wouldn't trip the 0.5 threshold, but
 // `missing/attempted` is 1.0 and does.
+//
+// On an early-close day, rows after the close with no underlying price are not
+// counted as missing (see `enrichQuoteRows`).
 //
 // Tunable from telemetry: lower → more conservative (false-positives on
 // genuinely-sparse chain reads); higher → more leakage of null-greeks rows.
@@ -682,6 +686,12 @@ export class MarketIngestor {
       }
     }
 
+    // On a half day the quotes run past the underlying's last bar, so those rows
+    // have no price by design and are not a gap. Counted where the lookup happens,
+    // so only rows that reached it are taken out of the coverage check.
+    const halfDay = knownEarlyClose(date);
+    let unpricedAfterClose = 0;
+
     const stats = await applyQuoteGreeksParallel({
       rows,
       getDate: (row) => row.timestamp.slice(0, 10),
@@ -696,10 +706,15 @@ export class MarketIngestor {
           expiration: contract.expiration,
         };
       },
-      getUnderlyingPrice: (_rowDate, time) => underlyingPriceByTime.get(time),
+      getUnderlyingPrice: (_rowDate, time) => {
+        const price = underlyingPriceByTime.get(time);
+        if (price === undefined && halfDay && time > EARLY_CLOSE_TIME) unpricedAfterClose++;
+        return price;
+      },
       mode: "auto",
       defaultProviderSource,
     });
+    stats.missingUnderlyingRows -= unpricedAfterClose;
 
     return { rows, stats };
   }
