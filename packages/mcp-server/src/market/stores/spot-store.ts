@@ -6,9 +6,10 @@
  * The `abstract` keyword enforces at compile time that every subclass provides
  * an implementation of all four methods (STORE-05 contract).
  */
-import { existsSync, readdirSync } from "fs";
+import { existsSync, readdirSync, statSync } from "fs";
 import * as path from "path";
 import type { StoreContext, BarRow, CoverageReport } from "./types.ts";
+import { getDataRoot } from "../../db/data-root.ts";
 import { resolveMarketDir } from "../../db/market-datasets.ts";
 import { listExcludedXnysPartitionValues, listXnysSessionPartitionValues } from "./coverage.ts";
 import { buildLastDayUpperEtClause } from "./spot-sql.ts";
@@ -27,6 +28,58 @@ export class MarketDataAuthorityError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "MarketDataAuthorityError";
+  }
+}
+
+/**
+ * The data folder is missing, or holds no market data at all: almost always a
+ * wrong path, which must not look like "no rows". A first import is the one
+ * caller that may expect this and catches it.
+ */
+export class NoMarketDataError extends MarketDataAuthorityError {
+  constructor(message: string) {
+    super(message);
+    this.name = "NoMarketDataError";
+  }
+}
+
+/** Whether any Parquet file is stored below `dir`. Stops at the first one. */
+function holdsParquet(dir: string): boolean {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+  return entries.some((entry) => {
+    if (entry.name.startsWith(".")) return false;
+    const child = path.join(dir, entry.name);
+    if (entry.isFile()) return entry.name.endsWith(".parquet");
+    if (entry.isDirectory()) return holdsParquet(child);
+    if (!entry.isSymbolicLink() || !existsSync(child)) return false;
+    return statSync(child).isDirectory() ? holdsParquet(child) : child.endsWith(".parquet");
+  });
+}
+
+/**
+ * Called when a read found nothing. Returns when that can be a true answer, and
+ * throws `NoMarketDataError` when the folder itself is missing or empty. Outside
+ * Parquet mode spot bars live in DuckDB, so an empty market folder proves nothing.
+ */
+export function assertMarketDataPresent(ctx: StoreContext): void {
+  const root = getDataRoot(ctx.dataDir);
+  if (!existsSync(root)) {
+    throw new NoMarketDataError(
+      `The market data folder does not exist: ${root}. Check TRADEBLOCKS_DATA_ROOT or --data-root.`,
+    );
+  }
+  if (!ctx.parquetMode) return;
+  const marketDir = resolveMarketDir(ctx.dataDir);
+  if (!holdsParquet(marketDir)) {
+    throw new NoMarketDataError(
+      `No market data at all under ${marketDir}: the data folder is wrong, or nothing has been imported yet.`,
+    );
   }
 }
 

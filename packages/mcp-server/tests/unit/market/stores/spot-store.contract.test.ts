@@ -61,7 +61,7 @@ describe.each([
       /* no-op */
     },
   },
-])("SpotStore contract — $name backend", ({ make, refreshViews }) => {
+])("SpotStore contract — $name backend", ({ name, make, refreshViews }) => {
   let fixture: FixtureHandle;
   let store: ParquetSpotStore | DuckdbSpotStore;
 
@@ -131,6 +131,8 @@ describe.each([
 
   it("writeBars with empty array is a no-op", async () => {
     await store.writeBars("SPX", "2025-01-06", []);
+    // Another ticker is stored: an empty data folder is an error, not "no rows".
+    await store.writeBars("QQQ", "2025-01-06", makeBars("QQQ", "2025-01-06"));
     await refreshViews(fixture);
     const read = await store.readBars("SPX", "2025-01-06", "2025-01-06");
     expect(read).toEqual([]);
@@ -160,20 +162,22 @@ describe.each([
     await store.writeBars("SPX", "2025-01-08", makeBars("SPX", "2025-01-08"));
     await refreshViews(fixture);
 
-    const cov = await store.getCoverage("SPX", "2025-01-01", "2025-01-31");
+    const cov = await store.getCoverage("SPX", "2025-01-06", "2025-01-10");
     expect(cov.earliest).toBe("2025-01-06");
     expect(cov.latest).toBe("2025-01-08");
     expect(cov.totalDates).toBe(2);
-    expect(cov.missingDates).toEqual([]);
+    // 2025-01-09 was a market closure. The DuckDB backend does not report gaps.
+    expect(cov.missingDates).toEqual(name === "parquet" ? ["2025-01-07", "2025-01-10"] : []);
   });
 
   it("getCoverage on ticker with no rows returns empty report", async () => {
+    await store.writeBars("SPX", "2025-01-06", makeBars("SPX", "2025-01-06"));
     await refreshViews(fixture);
-    const cov = await store.getCoverage("QQQ", "2025-01-01", "2025-01-31");
+    const cov = await store.getCoverage("QQQ", "2025-01-06", "2025-01-07");
     expect(cov.earliest).toBeNull();
     expect(cov.latest).toBeNull();
     expect(cov.totalDates).toBe(0);
-    expect(cov.missingDates).toEqual([]);
+    expect(cov.missingDates).toEqual(name === "parquet" ? ["2025-01-06", "2025-01-07"] : []);
   });
 
   it("writeFromSelect lands rows in the partition and is readable via readBars", async () => {

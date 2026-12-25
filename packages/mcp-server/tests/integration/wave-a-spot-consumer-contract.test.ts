@@ -112,7 +112,9 @@ describe("spot-consumer contract: queryCoverage", () => {
     expect(result.summary).toContain("SPX");
   });
 
-  it("returns empty coverage cleanly when neither store has data", async () => {
+  it("returns empty coverage cleanly when neither store has data for the ticker", async () => {
+    // An entirely empty data folder is an error, so another ticker is stored.
+    await stores.spot.writeBars("QQQ", "2025-01-06", makeBars("QQQ", "2025-01-06"));
     await createMarketParquetViews(fixture.ctx.conn, fixture.ctx.dataDir);
     const result = await queryCoverage(stores, "SPX", "2025-01-01", "2025-01-31");
     expect(result.totalBars).toBe(0);

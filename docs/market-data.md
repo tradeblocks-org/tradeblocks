@@ -555,7 +555,8 @@ stored one, from `fetch_chain`, `refresh_market_data` and both import tools. Rul
   lists them in `details.nonTradingDays`; an import for one fails.
 - An answer without any contract on a trading day is reported and changes nothing. Weekdays
   before 2022 may have been holidays, so `fetch_chain` lists those in `details.emptyDays`.
-- A chain with under half the _distinct_ contracts stored for that day is refused.
+- A chain with under half the _distinct_ contracts stored for that day is refused. To store
+  a smaller one on purpose, move the stored file aside first.
 - If the stored file is damaged, nothing is written; move the named file aside and fetch the
   day again.
 - A chain with under half the distinct contracts of the previous stored session is saved,
@@ -594,6 +595,19 @@ including running MCP servers, before switching versions.
 
 DuckDB storage (without `TRADEBLOCKS_PARQUET=true`) keeps spot bars in a table with
 keyed `INSERT OR REPLACE`: it never deletes other minutes, but has no bar-size check.
+
+## Missing data and wrong folders
+
+`getCoverage` of the Parquet spot and quote stores lists the sessions of the requested
+range that have no file in `missingDates`. Closures, today and later dates, and dates
+outside the 2022-2030 calendar are not listed. A file that exists is not checked for
+completeness.
+
+A quote read, or a spot read in Parquet storage, that finds nothing fails with
+`NoMarketDataError` when the data folder does not exist. In Parquet storage it also fails
+when the folder holds no market data at all. That is almost always a wrong
+`TRADEBLOCKS_DATA_ROOT`. First imports are exempt. Not covered: spot reads in
+DuckDB storage, and `run_sql`, whose market tables are empty in that case.
 
 ## Quote-store read projections
 

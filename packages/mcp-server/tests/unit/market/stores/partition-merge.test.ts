@@ -281,12 +281,22 @@ describe("spot partitions", () => {
   });
 
   it("loses nothing when two writers meet on one day", async () => {
-    await store.writeBars("SPX", DATE, bars("SPX", 0, 2, 100));
-    await Promise.all([
-      store.writeBars("SPX", DATE, bars("SPX", 2, 50, 100)),
-      store.writeBars("SPX", DATE, bars("SPX", 52, 50, 100)),
-    ]);
-    expect(await read()).toHaveLength(102);
+    // Each writer has its own connection, like two processes. Two inserts with parameters that
+    // overlap on one DuckDB connection can fail ("Failed to execute prepared statement").
+    const otherInstance = await DuckDBInstance.create(":memory:");
+    const conn = await otherInstance.connect();
+    try {
+      const other = new ParquetSpotStore({ ...fixture.ctx, conn });
+      await store.writeBars("SPX", DATE, bars("SPX", 0, 2, 100));
+      await Promise.all([
+        store.writeBars("SPX", DATE, bars("SPX", 2, 50, 100)),
+        other.writeBars("SPX", DATE, bars("SPX", 52, 50, 100)),
+      ]);
+      expect(await read()).toHaveLength(102);
+    } finally {
+      conn.closeSync();
+      otherInstance.closeSync();
+    }
   });
 
   it("writes the first import into an empty data folder", async () => {
@@ -409,6 +419,28 @@ describe("MarketIngestor", () => {
       Array(6).fill(100),
     );
     expect(await stores.spot.readBars("QQQ", DATE, DATE)).toHaveLength(390);
+  });
+
+  it("names an earlier refusal when a bulk quote download breaks off on a later day", async () => {
+    const stores = createMarketStores(fixture.ctx);
+    // Another source is stored, so one new minute without Greeks is refused.
+    await stores.quote.writeQuotes("SPX", DATE, quotes(CALL, 0, 390, 10, THETA));
+    const base = provider({});
+    const ingestor = new MarketIngestor({
+      stores,
+      dataRoot: fixture.ctx.dataDir,
+      providerFactory: () => ({
+        ...base,
+        capabilities: () => ({ ...base.capabilities(), bulkByRoot: true }),
+        fetchBulkQuotes: async function* ({ date }) {
+          if (date !== DATE) throw new Error("stream broke off");
+          yield [{ ticker: CALL, timestamp: `${DATE} ${minuteAt(5)}`, bid: 20, ask: 21 }];
+        },
+      }),
+    });
+    await expect(
+      ingestor.ingestQuotes({ underlyings: ["SPX"], from: DATE, to: "2025-01-08" }),
+    ).rejects.toThrow(/stream broke off; refused before that: Stored data kept/);
   });
 
   it("reports a daily fetch onto stored minute bars as an error", async () => {

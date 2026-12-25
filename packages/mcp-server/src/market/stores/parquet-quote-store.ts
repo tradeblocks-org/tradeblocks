@@ -17,6 +17,7 @@
 import { existsSync } from "fs";
 import * as path from "path";
 import { QuoteStore } from "./quote-store.ts";
+import { assertMarketDataPresent } from "./spot-store.ts";
 import type {
   QuoteRow,
   CoverageReport,
@@ -24,7 +25,7 @@ import type {
   WindowQuoteRow,
   GreekColumn,
 } from "./types.ts";
-import { listXnysSessionPartitionValues } from "./coverage.ts";
+import { listMissingXnysSessions, listXnysSessionPartitionValues } from "./coverage.ts";
 import { isXnysSessionDate } from "../provenance/xnys-session-calendar.ts";
 import {
   resolveMarketDir,
@@ -460,11 +461,13 @@ export class ParquetQuoteStore extends QuoteStore {
       "option_quote_minutes",
       `underlying=${firstUnderlying}`,
     );
-    if (!existsSync(underlyingDir)) return new Map();
     const files = listXnysSessionPartitionValues(underlyingDir, from, to)
       .map((date) => path.join(underlyingDir, `date=${date}`, "data.parquet"))
       .filter((filePath) => existsSync(filePath));
-    if (files.length === 0) return new Map();
+    if (files.length === 0) {
+      assertMarketDataPresent(this.ctx);
+      return new Map();
+    }
 
     const source = readParquetFilesSql(files);
     const columns = await describeReadParquetColumns(this.ctx.conn, source);
@@ -572,6 +575,7 @@ export class ParquetQuoteStore extends QuoteStore {
       }
     }
 
+    if (out.size === 0) assertMarketDataPresent(this.ctx);
     return out;
   }
 
@@ -608,7 +612,10 @@ export class ParquetQuoteStore extends QuoteStore {
       `date=${date}`,
       "data.parquet",
     );
-    if (!existsSync(quoteFile) || !existsSync(chainFile)) return [];
+    if (!existsSync(quoteFile) || !existsSync(chainFile)) {
+      assertMarketDataPresent(this.ctx);
+      return [];
+    }
 
     const quoteSrc = readParquetFilesSql([quoteFile]);
     const chainSrc = readParquetFilesSql([chainFile]);
@@ -731,14 +738,13 @@ export class ParquetQuoteStore extends QuoteStore {
       "option_quote_minutes",
       `underlying=${underlying}`,
     );
-    if (!existsSync(dir)) {
-      return { earliest: null, latest: null, missingDates: [], totalDates: 0 };
-    }
+    // An absent folder lists as no partitions, so every session is missing.
     const dates = listXnysSessionPartitionValues(dir, from, to);
+    if (dates.length === 0) assertMarketDataPresent(this.ctx);
     return {
       earliest: dates[0] ?? null,
       latest: dates[dates.length - 1] ?? null,
-      missingDates: [],
+      missingDates: listMissingXnysSessions(dates, from, to),
       totalDates: dates.length,
     };
   }

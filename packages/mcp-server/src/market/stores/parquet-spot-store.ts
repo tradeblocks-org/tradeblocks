@@ -12,9 +12,9 @@
  */
 import { existsSync } from "fs";
 import * as path from "path";
-import { SpotStore, type SpotWriteOptions } from "./spot-store.ts";
+import { SpotStore, assertMarketDataPresent, type SpotWriteOptions } from "./spot-store.ts";
 import type { BarRow, CoverageReport } from "./types.ts";
-import { listXnysSessionPartitionValues } from "./coverage.ts";
+import { listMissingXnysSessions, listXnysSessionPartitionValues } from "./coverage.ts";
 import {
   resolveMarketDir,
   withMarketPartitionLock,
@@ -315,7 +315,10 @@ export class ParquetSpotStore extends SpotStore {
     // Canonical Parquet reads must never fall back to the global view glob:
     // that glob can include a weekday holiday partition which is outside the
     // XNYS manifest authority. No eligible file means no canonical rows.
-    if (direct === null) return [];
+    if (direct === null) {
+      assertMarketDataPresent(this.ctx);
+      return [];
+    }
     const { sql } = direct;
     const reader = await this.ctx.conn.runAndReadAll(sql);
     return reader.getRows().map((r) => ({
@@ -334,7 +337,10 @@ export class ParquetSpotStore extends SpotStore {
 
   async readDailyBars(ticker: string, from: string, to: string): Promise<BarRow[]> {
     const direct = this.buildDirectParquetReadBarsSQL(ticker, from, to, { dailyAgg: true });
-    if (direct === null) return [];
+    if (direct === null) {
+      assertMarketDataPresent(this.ctx);
+      return [];
+    }
     const { sql } = direct;
     const reader = await this.ctx.conn.runAndReadAll(sql);
     return reader.getRows().map((r) => ({
@@ -353,14 +359,13 @@ export class ParquetSpotStore extends SpotStore {
 
   async getCoverage(ticker: string, from: string, to: string): Promise<CoverageReport> {
     const tickerDir = path.join(resolveMarketDir(this.ctx.dataDir), "spot", `ticker=${ticker}`);
-    if (!existsSync(tickerDir)) {
-      return { earliest: null, latest: null, missingDates: [], totalDates: 0 };
-    }
+    // An absent folder lists as no partitions, so every session is missing.
     const dates = listXnysSessionPartitionValues(tickerDir, from, to);
+    if (dates.length === 0) assertMarketDataPresent(this.ctx);
     return {
       earliest: dates[0] ?? null,
       latest: dates[dates.length - 1] ?? null,
-      missingDates: [],
+      missingDates: listMissingXnysSessions(dates, from, to),
       totalDates: dates.length,
     };
   }

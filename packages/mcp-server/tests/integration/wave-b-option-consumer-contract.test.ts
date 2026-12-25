@@ -123,6 +123,19 @@ describe("tools/replay.ts — option-leg reads", () => {
   });
 
   it("returns empty Map when no quotes are seeded for the requested ticker", async () => {
+    // An entirely empty data folder is an error, so another ticker is stored.
+    await stores.spot.writeBars("QQQ", SPX_DATE, [
+      {
+        ticker: "QQQ",
+        date: SPX_DATE,
+        time: "09:30",
+        open: 500,
+        high: 501,
+        low: 499,
+        close: 500,
+        volume: 0,
+      },
+    ]);
     await createMarketParquetViews(fixture.ctx.conn, fixture.ctx.dataDir);
     const result = await stores.quote.readQuotes([SPX_5000C_OCC], SPX_DATE, SPX_DATE);
     // No partitions exist → empty Map (silent-empty signal).
@@ -186,6 +199,18 @@ describe("tools/greeks-attribution.ts — trading-days coverage", () => {
   });
 
   it("getCoverage reports 0 totalDates for an empty range", async () => {
+    await stores.spot.writeBars("SPX", "2025-01-02", [
+      {
+        ticker: "SPX",
+        date: "2025-01-02",
+        time: "09:30",
+        open: 100,
+        high: 101,
+        low: 99,
+        close: 100,
+        volume: 0,
+      },
+    ]);
     const coverage = await stores.spot.getCoverage("SPX", "2030-01-01", "2030-01-31");
     expect(coverage.totalDates).toBe(0);
   });
