@@ -96,6 +96,7 @@
 
 import { DuckDBInstance, DuckDBConnection } from "@duckdb/node-api";
 import { attachDatabase, isDamagedDatabaseError } from "./attach-database.ts";
+import { serializeStatements } from "./serialize-connection.ts";
 import { execFile } from "child_process";
 import * as os from "os";
 import * as path from "path";
@@ -427,7 +428,7 @@ async function openReadWriteConnection(
     memory_limit: memoryLimit,
     enable_external_access: "true",
   });
-  connection = await instance.connect();
+  connection = serializeStatements(await instance.connect());
 
   // Drop legacy market schema from analytics.duckdb before ATTACH.
   // Prevents DuckDB #14421 naming conflict: having tables in both the main DB
@@ -516,7 +517,7 @@ async function openReadOnlyConnection(
     enable_external_access: "true",
     access_mode: "READ_ONLY",
   });
-  connection = await instance.connect();
+  connection = serializeStatements(await instance.connect());
   if (storedMarketDbPath) {
     await attachMarketDb(connection, storedMarketDbPath, "read_only");
   }
@@ -1220,7 +1221,7 @@ export async function openMarketOnlyConnection(baseDir: string): Promise<MarketO
   const memoryInstance = await DuckDBInstance.create(":memory:", {
     enable_external_access: "true",
   });
-  const conn = await memoryInstance.connect();
+  const conn = serializeStatements(await memoryInstance.connect());
 
   // ATTACH market.duckdb as RW. Reuses the same path-resolution +
   // corruption-recovery logic as the regular RW path so callers see
@@ -1462,7 +1463,7 @@ export async function openMarketParquetConnection(
   const memoryInstance = await DuckDBInstance.create(":memory:", {
     enable_external_access: "true",
   });
-  const conn = await memoryInstance.connect();
+  const conn = serializeStatements(await memoryInstance.connect());
 
   // Apply resource bounds first — before schema creation, view registration, or
   // any caller query — so every statement on this connection runs under the cap.
