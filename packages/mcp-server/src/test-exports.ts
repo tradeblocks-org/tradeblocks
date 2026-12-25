@@ -296,6 +296,7 @@ export {
   NO_BID_MAX_PRIOR_MID,
   usableLegQuotes,
   quoteMinuteTiming,
+  unknownQuotesAreMinuteStart,
   isPossibleSpxAmMonthlyExpiry,
   spxPmSeries,
   chooseLegQuotes,

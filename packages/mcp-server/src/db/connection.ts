@@ -53,6 +53,9 @@
  *   - Leases are taken in exactly ONE place: the tool-registration wrapper in
  *     index.ts, which brackets every registered tool handler. Individual tools do
  *     not acquire leases, and must not need to.
+ *   - Closing or reopening the handle in another mode is a switch. Switches run one at
+ *     a time, and none starts while another tool call may still be using the handle:
+ *     an upgrade waits for those calls, a downgrade is left to the last lease.
  *   - Concurrent callers that find the handle closed share a single open. Two
  *     independent opens in one process would collide on the file lock and report
  *     contention against ourselves.
@@ -120,10 +123,18 @@ let idleTimer: NodeJS.Timeout | null = null;
 // both find the connection closed would each open it, and the second would fail
 // against the first's lock — manufacturing the very contention this fixes.
 let openInFlight: Promise<DuckDBConnection> | null = null;
-// A close yields (CHECKPOINT, DETACH) while `connection` is still non-null, so a
-// caller arriving mid-teardown would otherwise be handed a handle that is about to
-// be torn down under it. Callers wait for this instead and then open fresh.
-let closeInFlight: Promise<void> | null = null;
+// Every open, close, upgrade and downgrade yields while `connection` is half built or
+// half torn down. A caller arriving then must not take that handle or start a second
+// switch over it: two block tools called together did, which gave bad_weak_ptr,
+// "Unique file handle conflict", a recreated market.duckdb and native crashes.
+// So one switch runs at a time and everyone else waits for it.
+let switchInFlight: Promise<unknown> | null = null;
+// Leased calls that wait for a switch and therefore do not use the handle.
+let switchWaiters = 0;
+let leaseChangeListeners: Array<() => void> = [];
+// Counts upgrades that ended read-only because another server holds the write lock,
+// so calls that waited for that upgrade take its result instead of retrying in turn.
+let readOnlyFallbacks = 0;
 let instance: DuckDBInstance | null = null;
 let connection: DuckDBConnection | null = null;
 let connectionMode: "read_write" | "read_only" | null = null;
@@ -564,11 +575,13 @@ function resetConnectionState(): void {
  *   within DUCKDB_OPEN_WAIT_MS
  */
 export async function getConnection(dataDir: string): Promise<DuckDBConnection> {
-  // Never hand out a handle that is being torn down. A close yields part-way
-  // through while `connection` is still set, and a tool call arriving in that
-  // window would take the handle and then have it closed underneath it.
-  if (closeInFlight) {
-    await closeInFlight;
+  // Never hand out a handle that is being switched. Share a single open across
+  // concurrent callers: two callers that both find the connection released would
+  // otherwise race, and the loser would report a lock conflict against its own
+  // process's other open.
+  while (switchInFlight) {
+    if (openInFlight) return openInFlight;
+    await switchInFlight.catch(() => undefined);
   }
 
   // Return existing connection if available (singleton pattern)
@@ -576,14 +589,7 @@ export async function getConnection(dataDir: string): Promise<DuckDBConnection> 
     return connection;
   }
 
-  // Share a single open across concurrent callers. Two callers that both find the
-  // connection released would otherwise race, and the loser would report a lock
-  // conflict against its own process's other open.
-  if (openInFlight) {
-    return openInFlight;
-  }
-
-  openInFlight = openConnectionUnshared(dataDir)
+  openInFlight = runSwitch(() => openConnectionUnshared(dataDir))
     .then((conn) => {
       // Covers the startup open, which belongs to no tool call and would otherwise
       // sit on the file forever — the whole point of #445.
@@ -617,7 +623,7 @@ async function openConnectionUnshared(dataDir: string): Promise<DuckDBConnection
   const forceRecovery = (process.env.DUCKDB_LOCK_RECOVERY ?? "false") === "true";
 
   try {
-    return await openWithLockContention(dbPath, dataDir, threads, memoryLimit, forceRecovery);
+    return await openWithLockContention(dbPath, threads, memoryLimit, forceRecovery);
   } catch (error) {
     const errorMessage = error instanceof Error ? error.message : String(error);
 
@@ -669,7 +675,6 @@ const MAX_TERMINATIONS = 4;
 
 async function openWithLockContention(
   dbPath: string,
-  dataDir: string,
   threads: string,
   memoryLimit: string,
   forceRecovery: boolean,
@@ -687,8 +692,8 @@ async function openWithLockContention(
       await openReadWriteConnection(dbPath, threads, memoryLimit);
       // Release write lock after initialization — idle state is read-only, which
       // is what lets other servers open the same file at all.
-      await downgradeToReadOnly(dataDir);
-      return connection!; // downgradeToReadOnly reopened as RO
+      await reopenReadOnly();
+      return connection!;
     } catch (rwError) {
       const rwMessage = rwError instanceof Error ? rwError.message : String(rwError);
       if (!isLockError(rwMessage)) throw rwError;
@@ -836,6 +841,7 @@ export function acquireConnectionLease(): void {
 export function releaseConnectionLease(): void {
   if (leaseCount === 0) return;
   leaseCount -= 1;
+  notifyLeaseChange();
   if (leaseCount === 0) {
     scheduleIdleRelease();
   }
@@ -860,6 +866,116 @@ export async function withConnectionLease<T>(work: () => Promise<T>): Promise<T>
   }
 }
 
+/** How long a call waits for other calls to stop using the handle before it gives up. */
+const SWITCH_WAIT_MS = 30_000;
+
+function runSwitch<T>(work: () => Promise<T>): Promise<T> {
+  const running: Promise<T> = work().finally(() => {
+    if (switchInFlight === running) switchInFlight = null;
+  });
+  switchInFlight = running;
+  return running;
+}
+
+function notifyLeaseChange(): void {
+  const listeners = leaseChangeListeners;
+  leaseChangeListeners = [];
+  for (const listener of listeners) listener();
+}
+
+function nextLeaseChange(timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, timeoutMs);
+    leaseChangeListeners.push(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/**
+ * Wait until the handle is in the state the caller needs (`ready`), or until no other
+ * tool call uses it, then run `act`. `act` runs in the same tick as the check, so
+ * nothing can take the handle in between. Calls that wait here do not use the handle and
+ * do not count as users, so two waiting calls cannot block each other.
+ */
+async function whenUnused<T>(
+  ready: () => boolean,
+  act: (isReady: boolean) => Promise<T>,
+  onTimeout: () => T,
+): Promise<T> {
+  const deadline = Date.now() + SWITCH_WAIT_MS;
+  let acting: Promise<T>;
+  switchWaiters += 1;
+  notifyLeaseChange();
+  try {
+    for (;;) {
+      if (switchInFlight) {
+        await switchInFlight.catch(() => undefined);
+        continue;
+      }
+      const isReady = ready();
+      if (isReady || leaseCount <= switchWaiters) {
+        acting = act(isReady);
+        break;
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) return onTimeout();
+      await nextLeaseChange(remainingMs);
+    }
+  } finally {
+    switchWaiters -= 1;
+  }
+  return acting;
+}
+
+/**
+ * Wait until this process holds no read-write handle, for callers that open the
+ * database files in an instance of their own (query-sandbox.ts): DuckDB refuses a file
+ * that the same process has open read-write. The caller's lease keeps it that way.
+ */
+export async function ensureReadOnly(dataDir: string): Promise<void> {
+  await getConnection(dataDir);
+  await whenUnused(
+    () => connectionMode !== "read_write",
+    async (isReady) => {
+      if (!isReady) await runSwitch(reopenReadOnly);
+    },
+    () => {
+      throw new Error(BUSY_MESSAGE);
+    },
+  );
+}
+
+const BUSY_MESSAGE =
+  "Another tool call on this server is still using the database. Try again when it has finished.";
+
+/**
+ * Run `work` on a read-write handle that no other tool call can see, then reopen
+ * read-only. For work that changes the instance itself: run_sql locks its configuration
+ * down before a user's statement, which would break every call sharing the handle.
+ */
+export async function withExclusiveReadWrite<T>(
+  dataDir: string,
+  work: (conn: DuckDBConnection) => Promise<T>,
+): Promise<T> {
+  return whenUnused(
+    () => false,
+    () =>
+      runSwitch(async () => {
+        const conn = await openReadWriteWithRetries(dataDir);
+        try {
+          return await work(conn);
+        } finally {
+          await reopenReadOnly();
+        }
+      }),
+    () => {
+      throw new Error(BUSY_MESSAGE);
+    },
+  );
+}
+
 /**
  * Close the DuckDB connection and release resources.
  *
@@ -868,13 +984,21 @@ export async function withConnectionLease<T>(work: () => Promise<T>): Promise<T>
  * Safe to call multiple times or when no connection exists.
  */
 export async function closeConnection(options?: { abortIfLeased?: boolean }): Promise<void> {
-  if (closeInFlight) {
-    return closeInFlight;
+  // Wait for a switch in flight, but not for the whole budget of an open that waits for
+  // another server: a shutdown must not hang on it.
+  const deadline = Date.now() + 2000;
+  while (switchInFlight && Date.now() < deadline) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      switchInFlight.catch(() => undefined),
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+      }),
+    ]);
+    clearTimeout(timer);
   }
-  closeInFlight = closeConnectionUnshared(options).finally(() => {
-    closeInFlight = null;
-  });
-  return closeInFlight;
+  if (options?.abortIfLeased && leaseCount > 0) return;
+  return runSwitch(() => closeConnectionUnshared(options));
 }
 
 /**
@@ -898,7 +1022,7 @@ async function closeConnectionUnshared(options?: { abortIfLeased?: boolean }): P
     // the only point at which backing out is free. A lease taken during it means a
     // tool call has just been handed this handle; leave it open and let the next
     // release try again. Past this point the teardown is committed, and a caller
-    // arriving late waits on closeInFlight rather than seeing a half-detached handle.
+    // arriving late waits on switchInFlight rather than seeing a half-detached handle.
     if (abortIfLeased && leaseCount > 0) {
       return;
     }
@@ -933,7 +1057,8 @@ async function closeConnectionUnshared(options?: { abortIfLeased?: boolean }): P
 
 /**
  * Upgrade the connection to read-write mode for write operations.
- * No-op if already in read-write mode.
+ * No-op if already in read-write mode: tool calls at the same time share the handle.
+ * From read-only, waits until no other tool call is reading through the old handle.
  * Retries with backoff if another session briefly holds the write lock.
  *
  * @param dataDir - Directory where analytics.duckdb lives
@@ -945,8 +1070,28 @@ export async function upgradeToReadWrite(
   dataDir: string,
   options?: { fallbackToReadOnly?: boolean },
 ): Promise<DuckDBConnection> {
-  if (connectionMode === "read_write" && connection) return connection;
-  await closeConnection();
+  const fallback = options?.fallbackToReadOnly === true;
+  const fallbacksBefore = readOnlyFallbacks;
+  return whenUnused(
+    () =>
+      connection !== null &&
+      (connectionMode === "read_write" || (fallback && readOnlyFallbacks !== fallbacksBefore)),
+    (isReady) =>
+      isReady
+        ? Promise.resolve(connection!)
+        : runSwitch(() => openReadWriteWithRetries(dataDir, options)),
+    () => {
+      if (fallback && connection) return connection;
+      throw new Error(BUSY_MESSAGE);
+    },
+  );
+}
+
+async function openReadWriteWithRetries(
+  dataDir: string,
+  options?: { fallbackToReadOnly?: boolean },
+): Promise<DuckDBConnection> {
+  await closeConnectionUnshared();
 
   // Open directly in RW mode — do NOT go through getConnection() which would
   // downgrade back to RO immediately after init.
@@ -997,7 +1142,10 @@ export async function upgradeToReadWrite(
   if (options?.fallbackToReadOnly && storedDbPath && storedThreads && storedMemoryLimit) {
     try {
       await openReadOnlyConnection(storedDbPath, storedThreads, storedMemoryLimit);
-      if (connection) return connection;
+      if (connection) {
+        readOnlyFallbacks += 1;
+        return connection;
+      }
     } catch {
       // RO also failed (WAL may still exist from active writer)
     }
@@ -1016,15 +1164,22 @@ export async function upgradeToReadWrite(
 
 /**
  * Downgrade the connection to read-only mode after sync/write operations.
- * No-op if already in read-only mode.
+ * No-op if already in read-only mode, and while another tool call still uses the
+ * read-write handle: the last one's downgrade, or the idle release, closes it.
  * Closes the RW connection (checkpoints WAL, releases write lock) and reopens as RO.
  * Multiple processes can hold RO connections simultaneously.
  */
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 export async function downgradeToReadOnly(dataDir: string): Promise<void> {
+  while (switchInFlight) await switchInFlight.catch(() => undefined);
   if (connectionMode === "read_only") return;
   if (!connection) return;
-  await closeConnection();
+  if (leaseCount - 1 > switchWaiters) return;
+  await runSwitch(reopenReadOnly);
+}
+
+async function reopenReadOnly(): Promise<void> {
+  await closeConnectionUnshared();
   if (storedDbPath && storedThreads && storedMemoryLimit) {
     await openReadOnlyConnection(storedDbPath, storedThreads, storedMemoryLimit);
   }

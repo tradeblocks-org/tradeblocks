@@ -14,6 +14,7 @@ import {
   downgradeToReadOnly,
   getConnectionMode,
 } from "../db/connection.ts";
+import { withWriteTurn } from "../db/write-turn.ts";
 import { withFullSync } from "./middleware/sync-middleware.ts";
 import { createToolOutput } from "../utils/output-formatter.ts";
 import {
@@ -389,15 +390,17 @@ export function registerSchemaTools(server: McpServer, baseDir: string): void {
         const rowsBefore = Number(countResult.getRows()[0][0]);
 
         // Delete table data and sync metadata atomically
-        try {
-          await conn.run(`BEGIN TRANSACTION`);
-          await conn.run(`DELETE FROM ${fullTableName}`);
-          await conn.run(`DELETE FROM market._sync_metadata WHERE target_table = '${table}'`);
-          await conn.run(`COMMIT`);
-        } catch (e) {
-          await conn.run(`ROLLBACK`).catch(() => {});
-          throw e;
-        }
+        await withWriteTurn(async () => {
+          try {
+            await conn.run(`BEGIN TRANSACTION`);
+            await conn.run(`DELETE FROM ${fullTableName}`);
+            await conn.run(`DELETE FROM market._sync_metadata WHERE target_table = '${table}'`);
+            await conn.run(`COMMIT`);
+          } catch (e) {
+            await conn.run(`ROLLBACK`).catch(() => {});
+            throw e;
+          }
+        });
 
         const result = {
           table: fullTableName,

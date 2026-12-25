@@ -166,6 +166,22 @@ export abstract class QuoteStore {
     return out;
   }
 
+  /**
+   * Read one quote partition's minutes for a few OCC tickers on one date, up to
+   * `timeTo` (HH:MM, inclusive). The partition is named as stored
+   * (`option_quote_minutes/underlying=<partition>`), so a partition holding
+   * other expiries of the same roots (e.g. a term partition beside the
+   * same-day one) is read as such; no ticker-to-underlying resolution.
+   */
+  abstract readPartitionMinutes(
+    partition: string,
+    date: string,
+    occTickers: string[],
+    timeTo: string,
+  ): Promise<
+    { ticker: string; time: string; bid: number | null; ask: number | null; mid: number | null }[]
+  >;
+
   abstract getCoverage(underlying: string, from: string, to: string): Promise<CoverageReport>;
 
   /**

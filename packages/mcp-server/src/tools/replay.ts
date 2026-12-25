@@ -27,6 +27,8 @@ import {
   ooLegOccTicker,
   spxPmSeries,
   quoteMinuteTiming,
+  unknownQuotesAreMinuteStart,
+  UNKNOWN_QUOTE_TIMING_ENV,
   NO_BID_MAX_PRIOR_MID,
   type QuoteMinuteTiming,
   type ReplayLeg,
@@ -393,6 +395,8 @@ export async function handleReplayTrade(
   const unavailable: string[] = [];
   const notes: string[] = [];
   const timingsByDate = new Map<string, Set<QuoteMinuteTiming>>();
+  const unknownIsStart = unknownQuotesAreMinuteStart();
+  const declaredStartDates = new Set<string>();
   const barsByLeg: BarRow[][] = [];
   replayLegs = replayLegs.map((leg, i) => {
     const choice = chooseLegQuotes(leg.occTicker, quotesByOcc);
@@ -417,7 +421,12 @@ export async function handleReplayTrade(
     }
     for (const [date, rows] of quotesByDate) {
       const timings = timingsByDate.get(date) ?? new Set<QuoteMinuteTiming>();
-      timings.add(quoteMinuteTiming(rows));
+      let timing = quoteMinuteTiming(rows);
+      if (timing === "unknown" && unknownIsStart) {
+        timing = "start";
+        declaredStartDates.add(date);
+      }
+      timings.add(timing);
       timingsByDate.set(date, timings);
     }
     barsByLeg.push(
@@ -542,6 +551,12 @@ export async function handleReplayTrade(
       `Greeks on ${unknownTimingDates.size} date(s) use the underlying minute bar's mark, not its ` +
         "open: the stored quotes do not say whether they were taken at the start or the end of " +
         "the minute, so spot and quote can be up to about 30 seconds apart.",
+    );
+  }
+  if (!underlyingFromDaily && declaredStartDates.size > 0) {
+    notes.push(
+      `Quotes on ${declaredStartDates.size} date(s) do not say when in the minute they were taken; ` +
+        `they count as start-of-minute because ${UNKNOWN_QUOTE_TIMING_ENV} is set.`,
     );
   }
 

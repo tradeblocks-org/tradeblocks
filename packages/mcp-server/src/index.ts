@@ -34,6 +34,8 @@ import { registerRegimeAdvisorTools } from "./tools/regime-advisor.ts";
 import { registerReplayTools } from "./tools/replay.ts";
 import { registerSnapshotTools } from "./tools/snapshot.ts";
 import { registerExitAnalysisTools } from "./tools/exit-analysis.ts";
+import { registerBenchmarkAlphaTool } from "./tools/benchmark-alpha.ts";
+import { registerFillAuditTool } from "./tools/fill-audit.ts";
 import { registerBatchExitAnalysisTools } from "./tools/batch-exit-analysis.ts";
 import { registerGreeksAttributionTools } from "./tools/greeks-attribution.ts";
 import { registerMarketFetchTools } from "./tools/market-fetch.ts";
@@ -232,6 +234,8 @@ export function registerTradeBlocksCoreTools(
   registerReplayTools(server, baseDir, marketStores);
   registerSnapshotTools(server);
   registerExitAnalysisTools(server, baseDir, marketStores);
+  registerBenchmarkAlphaTool(server, baseDir, marketStores);
+  registerFillAuditTool(server, baseDir, marketStores);
   registerBatchExitAnalysisTools(server, baseDir, marketStores);
   registerGreeksAttributionTools(server, baseDir, marketStores);
   registerMarketFetchTools(server, baseDir, marketStores);

@@ -7,12 +7,17 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   closeConnection,
+  downgradeToReadOnly,
   getConnection,
+  getConnectionMode,
   getCurrentConnection,
+  upgradeToReadWrite,
+  withConnectionLease,
 } from "../../../../src/db/connection.ts";
 import { createMarketStores, type MarketStores } from "../../../../src/market/stores/index.ts";
 import { TickerRegistry } from "../../../../src/market/tickers/registry.ts";
 import { registerMarketFetchTools } from "../../../../src/tools/market-fetch.ts";
+import { leaseToolHandlers } from "../../../../src/tools/middleware/connection-lease.ts";
 import {
   candidateDays,
   filesByDate,
@@ -77,6 +82,21 @@ async function writeNaiveDayFile(dir: string, day: string): Promise<void> {
              10.0 AS bid, 11.0 AS ask
       FROM (VALUES (5900), (6000), (6100)) k(k), (VALUES ('CALL'), ('PUT')) r(r), (VALUES (0), (1)) m(m)
     ) TO '${join(dir, `${day}.parquet`)}' (FORMAT PARQUET)`);
+}
+
+/** A day whose 09:35 quotes are all NaN (as SPXW 2020-03-16, halted at the open): parity gives NaN. */
+async function writeNanOpenDayFile(dir: string, day: string): Promise<void> {
+  const conn = getCurrentConnection();
+  mkdirSync(join(dir, "SPXW", day.slice(0, 4)), { recursive: true });
+  await conn.run(`
+    COPY (
+      SELECT 'SPXW' AS symbol, CAST(DATE '${day}' + INTERVAL 7 DAY AS VARCHAR) AS expiration,
+             CAST(k AS DOUBLE) AS strike, r AS "right",
+             CAST(TIMESTAMPTZ '${day} 09:35:00-05' + INTERVAL (m) MINUTE AS TIMESTAMPTZ) AS "timestamp",
+             CASE WHEN m = 0 THEN CAST('NaN' AS DOUBLE) ELSE 10.0 END AS bid,
+             CASE WHEN m = 0 THEN CAST('NaN' AS DOUBLE) ELSE 11.0 END AS ask
+      FROM (VALUES (5900), (6000), (6100)) k(k), (VALUES ('CALL'), ('PUT')) r(r), (VALUES (0), (1)) m(m)
+    ) TO '${join(dir, "SPXW", day.slice(0, 4), `${day}.parquet`)}' (FORMAT PARQUET)`);
 }
 
 describe("import_option_archive", () => {
@@ -229,6 +249,18 @@ describe("import_option_archive", () => {
       f.includes("import-backup"),
     );
 
+  it("a NaN parity reference lists the day under noReferencePrice and the next day still imports", async () => {
+    await writeNanOpenDayFile(archive, "2026-01-15");
+    const r = await call({ from: "2026-01-15", to: "2026-01-16", strikePct: 1 });
+    expect(r.days.errors).toEqual([]);
+    expect((r.days as unknown as { noReferencePrice: string[] }).noReferencePrice).toEqual([
+      "2026-01-15",
+    ]);
+    expect(r.days.ok.map((d) => d.date)).toEqual(["2026-01-16"]);
+    expect(r.strikeReference).toEqual([{ date: "2026-01-16", source: "parity", price: 6000 }]);
+    expect(await quoteCount("2026-01-15")).toBe(0);
+  });
+
   it("a replace the quote store refuses publishes nothing and keeps the previous day", async () => {
     await call({ from: "2026-01-16", to: "2026-01-16", dteMax: 7 }); // 12 contracts, 24 quotes
     // puts at 0 DTE only: 6 quotes < 50% of 24 → quote shrink guard refuses
@@ -282,6 +314,40 @@ describe("import_option_archive", () => {
     expect(await chainCount("2026-01-20")).toBe(3);
     expect(await quoteCount("2026-01-20")).toBe(6);
     expect(leftoverBackups("2026-01-20")).toEqual([]);
+  });
+
+  it("another tool's upgrade and downgrade between two days does not cut the import", async () => {
+    // Prod (SPXW 2020-12-22, 2021-01-14, 2021-01-19): any block tool called during an
+    // import (withSyncedBlock: upgrade, sync, downgrade) closed the process-wide handle
+    // the import was writing with: bad_weak_ptr on the next day, then
+    // "connection disconnected" for every later one. Leased as in index.ts.
+    const leased = new McpServer({ name: "option-archive-leased", version: "1.0.0" });
+    const leasedClient = new Client({ name: "option-archive-leased-client", version: "1.0.0" });
+    registerMarketFetchTools(leaseToolHandlers(leased), dataDir, stores);
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await leased.connect(st);
+    await leasedClient.connect(ct);
+    const writeChain = stores.chain.writeFromSelect.bind(stores.chain);
+    jest.spyOn(stores.chain, "writeFromSelect").mockImplementationOnce(async (...a) => {
+      const written = await writeChain(...a);
+      await withConnectionLease(async () => {
+        await upgradeToReadWrite(dataDir, { fallbackToReadOnly: true });
+        await downgradeToReadOnly(dataDir);
+      });
+      return written;
+    });
+    const out = await leasedClient.callTool({
+      name: "import_option_archive",
+      arguments: { path: archive, underlying: "SPX", from: "2026-01-16", to: "2026-01-20" },
+    });
+    await leasedClient.close();
+    await leased.close();
+    const r = out.structuredContent as unknown as Result;
+    expect(r.days.errors).toEqual([]);
+    expect(r.days.ok.map((d) => d.date)).toEqual(["2026-01-16", "2026-01-20"]);
+    expect(await quoteCount("2026-01-20")).toBe(12);
+    // the import's own downgrade, the last one, still releases the write handle
+    expect(getConnectionMode()).toBe("read_only");
   });
 
   it("a failed chain write on a new day leaves no quote partition behind", async () => {

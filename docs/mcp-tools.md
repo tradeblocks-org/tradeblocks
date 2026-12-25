@@ -111,7 +111,11 @@ How the replay tools (`replay_trade`, `analyze_exit_triggers`, `decompose_greeks
   quote-mid greeks). Massive quotes are the last of the minute and keep the bar's
   mark, `(high + low) / 2` without bid/ask. `source: "nbbo"` is written for both
   providers, so quotes without other provenance, including ThetaData bulk downloads
-  and archive imports, also keep the bar's mark, with a note.
+  and archive imports, also keep the bar's mark, with a note. If you know that all such
+  quotes in your store were taken at the start of the minute, as in a ThetaData archive,
+  set `TRADEBLOCKS_UNKNOWN_QUOTE_TIMING=start` on the server: they then use the minute
+  bar's open, and a note says so. Do not set it if the store also holds Massive quotes.
+  Any other value is refused.
 - **Rate.** Greeks use the bundled SOFR rate of the trade's open date
   (`riskFreeRate`).
 - **Mids below the lower bound.** An in-the-money leg quoted below its European
@@ -769,6 +773,9 @@ dataset fields. Time-of-day uses valid trade times independently of market cover
 | `what_if_scaling`             | Trade-derived sizing counterfactuals, not the shared-funds result of a native Option Omega Portfolio backtest. Confirm a surviving fixed allocation with that native backtest.                                                      |
 | `paired_bootstrap_comparison` | Paired bootstrap intervals for two strategy runs                                                                                                                                                                                    |
 | `get_rule_calendar`           | Check entries against a stated entry rule: missing rule days, stated vs. actual DTE per year, entries outside the entry window                                                                                                      |
+| `get_sharpe_inference`        | PSR, DSR at N trials, expected max Sharpe, break-even N and MinTRL of marked daily returns (daily log) on fixed capital, or of the excess over a baseline block                                                                     |
+| `get_benchmark_alpha`         | CAPM alpha vs a beta-matched underlying + T-bill (DTB3) benchmark with Newey-West (HAC) errors                                                                                                                                      |
+| `audit_fills`                 | Sample a strategy's Option Omega fills and compare each leg with the stored minute quotes at entry and exit; flag quote artifacts                                                                                                   |
 
 ### Rule calendar
 
@@ -822,6 +829,91 @@ first eligible listed expiry.
   expiry is on or before `recordEnd` still counts as missing; 0 DTE is never
   affected. Without `recordEnd` the report has no
   `unobservableRuleDays`.
+
+### Sharpe inference
+
+`get_sharpe_inference` answers "is this Sharpe more than luck, and more than the
+best of N tries?" for one strategy, or for its daily excess over a baseline
+(`baseline: {blockId, strategy}`, e.g. the naive version of the same trade).
+
+- Series: the block's marked daily equity, the `P/L` column of its daily log
+  (Option Omega daily log, imported with `import_csv` `dailyLogPath`). One
+  block per strategy: a block with more than one strategy, or without a daily
+  log, is refused. Trade P&L spread over the days held is not used: for a
+  trade held for weeks it smooths the series, and PSR and DSR overstate.
+- Grid: every NYSE session in the window (`grid: "xnys"`, the only value). A
+  session without a daily-log row, or a row without P/L, is refused with its
+  date, never filled. Window = `coverage` (`from`/`through`, e.g. the backtest
+  range), else the daily log's first to last date (with a baseline, the
+  overlap of both). Daily return = P/L / `capitalBasis.amount`
+  (`mode: "fixed"`); the excess is the difference of the two blocks' daily
+  returns, session by session.
+- Every Sharpe figure is **daily**, never annualized: `sharpe`, the benchmark
+  Sharpe `expectedMaxSharpe[N]` (SR0) and the trial-Sharpe variance
+  `trialSharpeVariance` (default 1/T; pass a grid's cross-sectional variance of
+  daily Sharpes when you have it). Mixing an annualized SR0 with a daily Sharpe
+  is the usual DSR unit error.
+- `psr`: PSR against 0 with the series' skewness and kurtosis (not excess).
+  `dsr[N]`: PSR against SR0(N) for each N of `trials` (default 1, 10, 100,
+  1000); SR0(1) = 0. `breakEvenTrials`: the largest N whose DSR still exceeds
+  `confidence` (default 0.95); 0 when N = 1 fails, capped at 10^9
+  (`breakEvenTrialsCapped`). `minTrl`: sessions needed for PSR to reach
+  `confidence`; null when the Sharpe is not positive.
+
+### Benchmark alpha
+
+`get_benchmark_alpha` tests whether a strategy beats the mix of its underlying
+and T-bills with the same beta, the premium any short-option seller earns.
+
+- Strategy series as in `get_sharpe_inference`: the block's marked daily
+  equity (daily-log P/L, one strategy per block, fixed capital, every session;
+  a block without a daily log or a missing session is refused). Underlying
+  return = RTH daily close / previous session close - 1 from the local market
+  store (`benchmark.ticker`; import its daily bars first). A session without a bar is refused with its date, never filled. Underlying returns are price-only and ignore dividends and splits.
+- `riskFree: "DTB3"`: FRED 3-month T-bill rate, annual % / 100 / 252 per day,
+  the convention of `get_statistics`' Sharpe; `riskFreeResolution` counts days
+  that used a prior or out-of-table rate.
+- OLS of `strategy - rf` on `underlying - rf`: `beta`, `alpha` (daily), with
+  Newey-West standard errors (Bartlett, lag `hac.lags`, default
+  floor(4 (T/100)^(2/9)), no small-sample correction), two-sided `p` and
+  `alphaPositiveP`. `weights` = beta in the underlying, 1 - beta in T-bills;
+  `alpha` is the mean daily excess over that mix (`alphaAnnualized` x 252,
+  `alphaUsdPerDay` x amount). Because the backtest earns no interest on cash,
+  a zero-profit strategy shows negative alpha equal to the risk-free rate.
+
+### Fill audit
+
+`audit_fills` checks a sample of one strategy's Option Omega fills against the
+minute quotes in the local store (`option_quote_minutes`), leg by leg.
+
+- Input: `blockId`, `strategy` (needed when the block holds several),
+  `underlying`, `quotePartitions` (stored partitions to read, e.g. a same-day
+  and a term partition; default the underlying), optional `roots`, and the
+  sample rule `seed`, `random`, `worstDays`, `bestDays`, plus
+  `tolerancePerShare` and `artifact {widthOverMid, midJump}`.
+- Sample: closed trades whose open and close dates lie inside the quote range
+  (first to last quote date of the partitions); `random` trades by FNV-1a
+  32-bit of `"<seed>:<dateOpened> <timeOpened>"`, plus every trade of the
+  `worstDays` / `bestDays` closing days with the lowest / highest summed P/L.
+  `drawnAs` lists every way a trade was drawn. Trades outside the range are
+  counted in `notCheckedShare`, never sampled.
+- Reads only the sampled trades' leg tickers on their entry and exit dates,
+  one partition file at a time (no join over the store).
+- Entry: each leg's fill vs bid, ask and mid at the entry minute. Exit: the
+  trade log has no per-leg exit price, so the exit is the net credit per
+  contract rebuilt from P/L, premium, commissions and contracts
+  (`exitPriceSource: "net"`), against the natural, mid and best credit of the
+  legs' quotes. An exit at or after 16:00 uses the last quoted minute at or
+  before it (`quoteMinute`).
+- Exit at expiry: only a leg expiring on the exit day settles
+  (`settledAtExit {leg, expiry, value, source}`, value = intrinsic from the
+  underlying's minute bar at the exit minute, null without a bar); only the
+  other legs' sale is compared, over the bar's low-high.
+- `artifacts` per trade: a leg quote at a fill minute whose width exceeds
+  `widthOverMid` of its own mid, whose mid moved more than `midJump` against
+  the previous quoted minute, or whose bid/ask is zero or crossed.
+- No quotes for the partitions: `quoteRange: null`, an empty sample and
+  `notRunReason`, never a pass.
 
 ### Paired comparison: days without a position
 

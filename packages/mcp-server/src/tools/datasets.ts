@@ -4,6 +4,7 @@ import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { processStaticDatasetContent, validateDatasetName } from "@tradeblocks/lib";
 import { getConnection, upgradeToReadWrite, downgradeToReadOnly } from "../db/connection.ts";
+import { withWriteTurn } from "../db/write-turn.ts";
 import { getDataRoot } from "../db/data-root.ts";
 import {
   ensureDatasetsSchema,
@@ -76,7 +77,7 @@ export function registerDatasetTools(server: McpServer, baseDir: string): void {
         };
         await upgradeToReadWrite(baseDir);
         try {
-          await replaceDataset(await getConnection(baseDir), entry);
+          await withWriteTurn(async () => replaceDataset(await getConnection(baseDir), entry));
         } finally {
           await downgradeToReadOnly(baseDir);
         }
@@ -130,14 +131,16 @@ export function registerDatasetTools(server: McpServer, baseDir: string): void {
       try {
         const conn = await getConnection(baseDir);
         await ensureDatasetsSchema(conn);
-        await conn.run("BEGIN TRANSACTION");
-        try {
-          await deleteDataset(conn, name);
-          await conn.run("COMMIT");
-        } catch (error) {
-          await conn.run("ROLLBACK");
-          throw error;
-        }
+        await withWriteTurn(async () => {
+          await conn.run("BEGIN TRANSACTION");
+          try {
+            await deleteDataset(conn, name);
+            await conn.run("COMMIT");
+          } catch (error) {
+            await conn.run("ROLLBACK");
+            throw error;
+          }
+        });
         return createToolOutput(`Deleted ${name}`, { name });
       } finally {
         await downgradeToReadOnly(baseDir);

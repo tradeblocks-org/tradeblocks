@@ -64,6 +64,9 @@ export * from "./parameter-study-selection.ts";
 export * from "./oo-replay-attribution.ts";
 export * from "./xnys-session-calendar.ts";
 export * from "./rule-calendar.ts";
+export * from "./sharpe-inference.ts";
+export * from "./benchmark-alpha.ts";
+export * from "./fill-audit.ts";
 export * from "./risk-budget-sizing.ts";
 // Re-export types for convenience
 export * from "../models/portfolio-stats.ts";
