@@ -147,6 +147,12 @@ export async function ensureTradeDataTable(conn: DuckDBConnection): Promise<void
   if (!(await hasColumn(conn, "trades", "trade_data", "entry_greeks_json"))) {
     await conn.run(`ALTER TABLE trades.trade_data ADD COLUMN entry_greeks_json JSON`);
   }
+  // Migration: add the underlying's price at entry and exit (the log's Opening Price / Closing Price).
+  for (const column of ["underlying_price_opened", "underlying_price_closed"]) {
+    if (!(await hasColumn(conn, "trades", "trade_data", column))) {
+      await conn.run(`ALTER TABLE trades.trade_data ADD COLUMN ${column} DOUBLE`);
+    }
+  }
 }
 
 /**

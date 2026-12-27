@@ -150,6 +150,16 @@ export const SCHEMA_DESCRIPTIONS: SchemaMetadata = {
             description: "Commissions paid at exit ($)",
             hypothesis: false,
           },
+          underlying_price_opened: {
+            description:
+              "Price of the underlying at entry, from the trade log's Opening Price (NULL when absent)",
+            hypothesis: false,
+          },
+          underlying_price_closed: {
+            description:
+              "Price of the underlying at exit, from the trade log's Closing Price (NULL when absent or still open)",
+            hypothesis: false,
+          },
         },
       },
       reporting_data: {
