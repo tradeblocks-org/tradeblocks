@@ -175,6 +175,32 @@ describe("audit_fills", () => {
     });
   });
 
+  it("lists profit-target closes far beyond the target, without any stored quote", async () => {
+    await setup(false);
+    // the first two trades: premium -1500, P/L 100 after 6.40 in fees; 1 % target = 15, multiple 7.09
+    const profitTarget = { type: "percentage", value: 1, maxMultiple: 3 };
+    const r = await call({ ...ARGS, profitTarget });
+    const over = r.structuredContent!.targetOvershoots as {
+      count: number;
+      pl: number;
+      trades: Array<Record<string, unknown>>;
+    };
+    expect(over).toMatchObject({ profitTarget, unusable: 0 });
+    expect(over.trades).toHaveLength(over.count);
+    expect(over.trades.filter((t) => t.pl === 100)).toEqual([
+      expect.objectContaining({ dateOpened: "2019-05-03", targetAmount: 15, multiple: 7.09 }),
+      expect.objectContaining({ dateOpened: "2019-05-10", targetAmount: 15, multiple: 7.09 }),
+    ]);
+    expect(r.content?.[0]?.text).toMatch(/profit-target closes exceed 3 times the target/);
+  });
+
+  it("answers as before without profitTarget", async () => {
+    await setup(false);
+    const r = await call(ARGS);
+    expect(r.structuredContent).not.toHaveProperty("targetOvershoots");
+    expect(r.content?.[0]?.text).not.toMatch(/profit-target/);
+  });
+
   it("refuses an unknown strategy, naming the block's strategies", async () => {
     await setup();
     const r = await call({ ...ARGS, strategy: "OTHER" });

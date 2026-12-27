@@ -914,6 +914,13 @@ minute quotes in the local store (`option_quote_minutes`), leg by leg.
   the previous quoted minute, or whose bid/ask is zero or crossed.
 - No quotes for the partitions: `quoteRange: null`, an empty sample and
   `notRunReason`, never a pass.
+- Optional `profitTarget {type: "percentage" | "fixedAmount", value,
+maxMultiple}` (default multiple 3): `targetOvershoots` lists the trades closed
+  by the profit target whose P/L before fees exceeds that multiple of the target
+  amount, largest first, at most 50, with their count and summed P/L. It reads
+  the trade log only, so it covers every closed trade and also works without
+  stored quotes. Such a close comes from a bad quote or from a gap between two
+  quotes; the tool lists it and leaves the trade in the block.
 
 ### Paired comparison: days without a position
 

@@ -13,6 +13,7 @@ import {
   auditFillTrade,
   drawFillAuditSample,
   fillAuditTicker,
+  findTargetOvershoots,
   formatDateKey,
   parseFillAuditLegs,
   type FillAuditBar,
@@ -41,7 +42,12 @@ const FILL_AUDIT_METHODOLOGY =
   "tolerancePerShare per leg. A leg quote at a fill minute is an artifact when its width (ask - " +
   "bid) exceeds artifact.widthOverMid of its own mid, its mid moved more than artifact.midJump " +
   "against the previous quoted minute, or its bid/ask is zero or crossed. midJumpVsPrevMinute " +
-  "is null when the leg has no earlier quote that day.";
+  "is null when the leg has no earlier quote that day. targetOvershoots (only with profitTarget) " +
+  "needs no quotes and covers every closed trade: those closed by the profit target whose P/L " +
+  "before fees per contract exceeds maxMultiple times the target amount.";
+
+/** Largest overshoots listed; `count` and `pl` cover all of them. */
+const MAX_OVERSHOOTS = 50;
 
 const PARTITION_RE = /^[A-Za-z0-9_.-]+$/;
 
@@ -92,6 +98,23 @@ const fillAuditInputSchema = z.object({
         .describe("A leg's relative mid move against the previous quoted minute"),
     })
     .describe("Quote artifact thresholds"),
+  profitTarget: z
+    .object({
+      type: z
+        .enum(["percentage", "fixedAmount"])
+        .describe("percentage of the premium, or fixedAmount in dollars per share"),
+      value: z.number().positive().describe("The strategy's profit target, e.g. 30 for 30 %"),
+      maxMultiple: z
+        .number()
+        .min(1)
+        .default(3)
+        .describe("List target closes above this multiple of the target amount (default 3)"),
+    })
+    .optional()
+    .describe(
+      "The strategy's profit target (the trade log does not hold it). With it, every closed trade " +
+        "is checked for a target close far beyond the target, with or without stored quotes.",
+    ),
 });
 
 type FillAuditInput = z.infer<typeof fillAuditInputSchema>;
@@ -149,6 +172,34 @@ async function auditFills(baseDir: string, stores: MarketStores, input: FillAudi
       `strategy "${name}" is not in block ${input.blockId} (${strategies.join(", ")}): pass one of them`,
     );
 
+  const toAudit = (t: (typeof trades)[number]) => ({
+    dateOpened: formatDateKey(t.dateOpened),
+    timeOpened: t.timeOpened,
+    dateClosed: formatDateKey(t.dateClosed!),
+    timeClosed: t.timeClosed ?? "16:00:00",
+    legs: t.legs,
+    pl: t.pl,
+    premium: t.premium,
+    commissions: (t.openingCommissionsFees ?? 0) + (t.closingCommissionsFees ?? 0),
+    plNetOfFees: t.plBasis !== "gross_before_fees",
+    contracts: t.numContracts,
+    reasonForClose: t.reasonForClose,
+  });
+  const over = input.profitTarget && findTargetOvershoots(trades.map(toAudit), input.profitTarget);
+  const targetOvershoots = over && {
+    profitTarget: input.profitTarget,
+    targetCloses: over.targetCloses,
+    unusable: over.unusable,
+    count: over.overshoots.length,
+    pl: Number(over.overshoots.reduce((a, t) => a + t.pl, 0).toFixed(2)),
+    strategyPl: Number(trades.reduce((a, t) => a + t.pl, 0).toFixed(2)),
+    trades: over.overshoots.slice(0, MAX_OVERSHOOTS),
+  };
+  const overshootText = targetOvershoots
+    ? ` ${targetOvershoots.count} of ${targetOvershoots.targetCloses} profit-target closes exceed ` +
+      `${input.profitTarget!.maxMultiple} times the target.`
+    : "";
+
   const sampleRule = {
     seed: input.seed,
     random: input.random,
@@ -166,6 +217,7 @@ async function auditFills(baseDir: string, stores: MarketStores, input: FillAudi
     artifactThresholds: input.artifact,
     exitPriceSource: "net" as const,
     methodology: FILL_AUDIT_METHODOLOGY,
+    ...(targetOvershoots ? { targetOvershoots } : {}),
   };
 
   const coverage = await Promise.all(
@@ -177,7 +229,7 @@ async function auditFills(baseDir: string, stores: MarketStores, input: FillAudi
     const reason =
       `no quotes in ${partitions.join(", ")}: nothing checked. Import option quotes for ${underlying} ` +
       `(import_option_archive) or name the partitions that hold them.`;
-    return createToolOutput(`Fill audit of "${name}": ${reason}`, {
+    return createToolOutput(`Fill audit of "${name}": ${reason}${overshootText}`, {
       ...head,
       quoteRange: null,
       tradesInRecord: trades.length,
@@ -245,19 +297,7 @@ async function auditFills(baseDir: string, stores: MarketStores, input: FillAudi
   const keys = [...drawn.keys()].sort();
   for (const key of keys) {
     const t = keyed.get(key)!;
-    const trade = {
-      dateOpened: formatDateKey(t.dateOpened),
-      timeOpened: t.timeOpened,
-      dateClosed: formatDateKey(t.dateClosed!),
-      timeClosed: t.timeClosed ?? "16:00:00",
-      legs: t.legs,
-      pl: t.pl,
-      premium: t.premium,
-      commissions: (t.openingCommissionsFees ?? 0) + (t.closingCommissionsFees ?? 0),
-      plNetOfFees: t.plBasis !== "gross_before_fees",
-      contracts: t.numContracts,
-      reasonForClose: t.reasonForClose,
-    };
+    const trade = toAudit(t);
     const legs = parseFillAuditLegs(t.legs, trade.dateOpened);
     if (!legs) {
       sample.push({
@@ -322,7 +362,7 @@ async function auditFills(baseDir: string, stores: MarketStores, input: FillAudi
     `${counts.sampled} sampled of ${keyed.size} trades in the quote range (${trades.length} closed), ` +
     `${counts.quoted} quoted, ${counts.outsideQuotes} fills outside quotes, ${counts.artifacts} trade(s) with a ` +
     `quote artifact, ${counts.settledExits} exit(s) at expiry with a settled leg; ${outside} trade(s) ` +
-    `(${(100 * notCheckedShare).toFixed(1)}%) outside the quote range not checked.`;
+    `(${(100 * notCheckedShare).toFixed(1)}%) outside the quote range not checked.${overshootText}`;
   return createToolOutput(summary, {
     ...head,
     quoteRange,
