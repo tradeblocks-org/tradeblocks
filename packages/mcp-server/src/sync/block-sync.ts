@@ -98,6 +98,12 @@ function parseCsvNumber(value: string | undefined, fallback = Number.NaN): numbe
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+/** A price of the underlying; null when the column is absent, empty or 0 (a source without that price). */
+function parseUnderlyingPrice(value: string | undefined): number | null {
+  const price = parseCsvNumber(value);
+  return price > 0 ? price : null;
+}
+
 function firstCsvValue(record: Record<string, string>, ...headers: string[]): string | undefined {
   for (const header of headers) {
     if (record[header] !== undefined && record[header] !== "") {
@@ -193,8 +199,8 @@ async function insertTradeBatch(
   if (batch.length === 0) return;
 
   // Build VALUES placeholders: ($1, $2, $3, ...), ($15, $16, $17, ...), ...
-  // Each row has 17 columns: block_id + trade fields + reported P/L provenance + ticker.
-  const columnsPerRow = 17;
+  // Each row has 19 columns: block_id + trade fields + reported P/L provenance + ticker + underlying prices.
+  const columnsPerRow = 19;
   const placeholders: string[] = [];
   const params: (string | number | null)[] = [];
 
@@ -255,6 +261,8 @@ async function insertTradeBatch(
       isNaN(openingCommissions) ? 0 : openingCommissions, // opening_commissions
       isNaN(closingCommissions) ? 0 : closingCommissions, // closing_commissions
       ticker, // ticker
+      parseUnderlyingPrice(record["Opening Price"]), // underlying_price_opened
+      parseUnderlyingPrice(record["Closing Price"]), // underlying_price_closed
     );
   }
 
@@ -262,7 +270,8 @@ async function insertTradeBatch(
     INSERT INTO trades.trade_data (
       block_id, date_opened, time_opened, strategy, legs, premium,
       num_contracts, pl, reported_pl, pl_basis, date_closed, time_closed, reason_for_close,
-      margin_req, opening_commissions, closing_commissions, ticker
+      margin_req, opening_commissions, closing_commissions, ticker,
+      underlying_price_opened, underlying_price_closed
     ) VALUES ${placeholders.join(", ")}
   `;
 
@@ -358,8 +367,9 @@ async function insertReportingBatch(
  * v4: Reject gross-before-fees rows whose fee fields are unavailable
  * v5: Re-express TAT reporting initial premium as a signed per-share quote
  * v6: Preserve reporting log Account column in trades.reporting_data
+ * v7: Keep the trade log's underlying price at entry and exit in trades.trade_data
  */
-const PARSE_VERSION = "v6";
+const PARSE_VERSION = "v7";
 
 function versionedHash(hash: string): string {
   return `${hash}:${PARSE_VERSION}`;
