@@ -1,10 +1,12 @@
 import {
   auditFillTrade,
   drawFillAuditSample,
+  findTargetOvershoots,
   fillAuditQuoteAt,
   fillAuditTicker,
   parseFillAuditLegs,
   type FillAuditMinute,
+  type FillAuditTrade,
 } from "@tradeblocks/lib";
 import { describe, expect, it } from "@jest/globals";
 import {
@@ -279,5 +281,59 @@ describe("fill audit: leg ratios and mid-day missing quotes", () => {
       notQuoted: expect.stringMatching(/SPXW240315C05050000 exit/),
     });
     expect(r.settledAtExit).toBeUndefined();
+  });
+});
+
+describe("findTargetOvershoots", () => {
+  const trade = (over: Partial<FillAuditTrade>): FillAuditTrade => ({
+    dateOpened: "2024-01-08",
+    timeOpened: "10:00:00",
+    dateClosed: "2024-01-12",
+    timeClosed: "10:12:00",
+    legs: "1 Mar 8 4700 C STO 100.00 | 1 Apr 5 4700 C BTO 140.00",
+    pl: 1200,
+    premium: -4000,
+    commissions: 6.4,
+    plNetOfFees: true,
+    contracts: 1,
+    reasonForClose: "Profit Target",
+    ...over,
+  });
+  const target = { type: "percentage" as const, value: 30, maxMultiple: 3 };
+
+  it("lists only target closes above the multiple, largest first, per contract and before fees", () => {
+    const r = findTargetOvershoots(
+      [
+        trade({}), // at the target
+        trade({ pl: 3593.6 }), // 3600 before fees = exactly 3 x 1200: not above
+        trade({ pl: 3594.6, dateOpened: "2024-01-09" }),
+        trade({ pl: 500000, contracts: 2, commissions: 12.8, dateOpened: "2024-01-10" }),
+        trade({ pl: 500000, reasonForClose: "Stop Loss" }),
+        trade({ pl: 500000, reasonForClose: undefined }),
+      ],
+      target,
+    );
+    expect(r.targetCloses).toBe(4);
+    expect(r.overshoots.map((o) => [o.dateOpened, o.targetAmount, o.multiple])).toEqual([
+      ["2024-01-10", 1200, 208.34],
+      ["2024-01-09", 1200, 3],
+    ]);
+  });
+
+  it("takes a fixed target in dollars per share and a gross P/L as it is", () => {
+    const r = findTargetOvershoots([trade({ pl: 2000, plNetOfFees: false })], {
+      type: "fixedAmount",
+      value: 5,
+      maxMultiple: 3,
+    });
+    expect(r.overshoots).toMatchObject([{ targetAmount: 500, multiple: 4 }]);
+  });
+
+  it("counts target closes without a premium instead of passing them", () => {
+    expect(findTargetOvershoots([trade({ premium: 0 })], target)).toEqual({
+      targetCloses: 1,
+      unusable: 1,
+      overshoots: [],
+    });
   });
 });

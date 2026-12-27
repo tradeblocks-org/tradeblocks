@@ -169,6 +169,71 @@ export function drawFillAuditSample(
   return out;
 }
 
+export interface FillAuditTarget {
+  /** percentage of the premium, or dollars per share of premium (Option Omega's FixedAmount). */
+  type: "percentage" | "fixedAmount";
+  value: number;
+  /** A target close above this multiple of the target amount is listed. */
+  maxMultiple: number;
+}
+
+export interface FillAuditOvershoot {
+  dateOpened: string;
+  timeOpened: string;
+  dateClosed: string;
+  timeClosed: string;
+  legs: string;
+  premium: number;
+  pl: number;
+  /** Dollars per contract the target stands for on this trade. */
+  targetAmount: number;
+  /** P/L before fees per contract over targetAmount. */
+  multiple: number;
+}
+
+const TARGET_REASON = /profit target/i;
+
+/**
+ * Trades closed by the profit target far beyond it. Such a close filled at a price the
+ * target does not explain: a bad quote, or a gap between two quotes. Needs the trade log
+ * only, so it covers every trade, not a sample. `unusable` counts target closes without
+ * a premium to take the percentage of.
+ */
+export function findTargetOvershoots(
+  trades: FillAuditTrade[],
+  target: FillAuditTarget,
+): { targetCloses: number; unusable: number; overshoots: FillAuditOvershoot[] } {
+  const closes = trades.filter((t) => TARGET_REASON.test(t.reasonForClose ?? ""));
+  let unusable = 0;
+  const overshoots: FillAuditOvershoot[] = [];
+  for (const t of closes) {
+    const targetAmount =
+      target.type === "percentage"
+        ? (target.value / 100) * Math.abs(t.premium)
+        : target.value * 100;
+    const perContract = (t.pl + (t.plNetOfFees ? t.commissions : 0)) / t.contracts;
+    if (!(targetAmount > 0) || !Number.isFinite(perContract)) {
+      unusable++;
+      continue;
+    }
+    const multiple = perContract / targetAmount;
+    if (multiple > target.maxMultiple)
+      overshoots.push({
+        dateOpened: t.dateOpened,
+        timeOpened: t.timeOpened,
+        dateClosed: t.dateClosed,
+        timeClosed: t.timeClosed,
+        legs: t.legs,
+        premium: t.premium,
+        pl: t.pl,
+        targetAmount: Number(targetAmount.toFixed(2)),
+        multiple: Number(multiple.toFixed(2)),
+      });
+  }
+  overshoots.sort((a, b) => b.multiple - a.multiple);
+  return { targetCloses: closes.length, unusable, overshoots };
+}
+
 const fin = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
 /** Round to 4 decimals on the exact binary value (as Python's round). */
 const r4 = (x: number) => Number(x.toFixed(4));
