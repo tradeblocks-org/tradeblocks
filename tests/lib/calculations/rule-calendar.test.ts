@@ -3,6 +3,7 @@ import {
   calendarDaysBetween,
   enumerateXnysSessionsV2,
   ooFrontExpiry,
+  type EntryRule,
   type RuleCalendarTrade,
 } from "@tradeblocks/lib";
 import { describe, expect, it } from "@jest/globals";
@@ -162,6 +163,96 @@ describe("rule days", () => {
         selection: "exact",
       }),
     ).toThrow(RangeError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Days on which no trade could be opened
+// ---------------------------------------------------------------------------
+
+describe("impossible rule days", () => {
+  const calendar: EntryRule = {
+    entryWeekdays: [5],
+    dte: 5,
+    legDtes: [5, 7],
+    selection: "exact",
+    entryWindow: { from: "15:15", to: "15:15" },
+  };
+  const range = { from: "2018-01-01", through: "2026-12-28" };
+  const report = (
+    rule: EntryRule,
+    trades: RuleCalendarTrade[] = [],
+    over = range,
+    recordEnd?: string,
+  ) => buildRuleCalendar(trades, rule, over, recordEnd === undefined ? undefined : { recordEnd });
+
+  it("leaves holiday expiries and early closes out of the missing days and their share", () => {
+    // Every Friday is untraded except the day whose expiry closed at short notice.
+    const r = report(calendar, [
+      { openDate: "2018-11-30", openTime: "15:15", legs: ooLegs("2018-12-05") },
+    ]);
+    expect(r.ruleDays).toBe(452);
+    expect(r.impossibleRuleDays.count).toBe(31);
+    expect(r.impossibleRuleDays.byReason).toEqual({
+      expiry_not_a_session: 22,
+      entry_after_early_close: 9,
+    });
+    expect(r.impossibleRuleDays.sample.slice(0, 3)).toEqual([
+      { date: "2018-03-23", reason: "expiry_not_a_session" }, // + 7 is Good Friday
+      { date: "2018-06-29", reason: "expiry_not_a_session" }, // + 5 is 4 July
+      { date: "2018-11-23", reason: "entry_after_early_close" },
+    ]);
+    expect(r.missingRuleDays.count).toBe(452 - 31 - 1);
+    expect(r.missingRuleDays.share).toBeCloseTo(420 / 421, 12);
+  });
+
+  it("looks at the front leg only without legDtes", () => {
+    const { legDtes: _, ...front } = calendar;
+    const all = report(front, [], { from: "2018-03-19", through: "2018-03-25" });
+    expect(all.missingRuleDays.sample).toEqual(["2018-03-23"]);
+    expect(all.impossibleRuleDays).toEqual({
+      count: 0,
+      byReason: { expiry_not_a_session: 0, entry_after_early_close: 0 },
+      sample: [],
+    });
+  });
+
+  it("never lists a day with an entry", () => {
+    const week = { from: "2018-11-19", through: "2018-11-25" };
+    const trade = { openDate: "2018-11-23", openTime: "15:15", legs: ooLegs("2018-11-28") };
+    expect(report(calendar, [], week).impossibleRuleDays.count).toBe(1);
+    const traded = report(calendar, [trade], week);
+    expect(traded.impossibleRuleDays.count).toBe(0);
+    expect(traded.missingRuleDays).toEqual({ count: 0, share: 0, sample: [] });
+  });
+
+  it("excuses nothing where a trade was possible", () => {
+    // The next listed expiry is taken; the window opens before the early close.
+    const next: EntryRule = {
+      ...calendar,
+      selection: "firstAtLeast",
+      entryWindow: { from: "13:00", to: "15:15" },
+    };
+    expect(report(next).impossibleRuleDays.count).toBe(0);
+    // An expiry on a day of mourning had been listed.
+    const mourning = report(calendar, [], { from: "2018-11-26", through: "2018-12-02" });
+    expect(mourning.missingRuleDays.sample).toEqual(["2018-11-30"]);
+    // Past the calendar nothing is known.
+    const end = { from: "2030-12-27", through: "2030-12-27" };
+    expect(report(calendar, [], end).missingRuleDays.count).toBe(1);
+  });
+
+  it("reports a day after the record end as unobservable, not as impossible", () => {
+    const week = { from: "2026-12-14", through: "2026-12-20" };
+    expect(report(calendar, [], week, "2026-12-28").impossibleRuleDays.count).toBe(1);
+    const cut = report(calendar, [], week, "2026-12-22");
+    expect(cut.unobservableRuleDays!.count).toBe(1);
+    expect(cut.impossibleRuleDays.count).toBe(0);
+    expect(cut.missingRuleDays).toEqual({ count: 0, share: null, sample: [] });
+  });
+
+  it("refuses legDtes whose smallest value is not dte", () => {
+    expect(() => report({ ...calendar, legDtes: [7, 9] })).toThrow(/smallest must be dte \(5\)/);
   });
 });
 
@@ -346,9 +437,12 @@ describe("end of the record (recordEnd)", () => {
 
   it("does not count a rule day whose entry would expire after recordEnd as missing", () => {
     const before = buildRuleCalendar(allButLast(), rule, range);
-    expect(before.missingRuleDays.count).toBe(1);
+    // 2023-12-18 + 7 is Christmas, so the day is not missing either way.
+    expect(before.missingRuleDays.count).toBe(0);
+    expect(before.impossibleRuleDays.count).toBe(1);
 
     const report = buildRuleCalendar(allButLast(), rule, range, { recordEnd: "2023-12-18" });
+    expect(report.impossibleRuleDays.count).toBe(0);
     expect(report.missingRuleDays).toEqual({ count: 0, share: 0, sample: [] });
     expect(report.unobservableRuleDays).toEqual({
       recordEnd: "2023-12-18",

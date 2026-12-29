@@ -781,7 +781,8 @@ dataset fields. Time-of-day uses valid trade times independently of market cover
 
 `get_rule_calendar` checks one strategy's entries against the calendar a stated
 entry rule implies. Input: `rule.entryWeekdays` (1 = Monday ... 5 = Friday, or
-`"daily"`), `rule.dte` (front-leg days to expiry), `rule.selection` and an
+`"daily"`), `rule.dte` (front-leg days to expiry), `rule.selection`, an optional
+`rule.legDtes` (DTE of every leg of a calendar spread, default `[dte]`) and an
 optional `rule.entryWindow` (`from`/`to`, `HH:mm`, inclusive, in the trade log's
 time zone), plus an optional `dateRange` of rule days (default: first through
 last entry date) and an optional `recordEnd` (see below).
@@ -794,6 +795,13 @@ first eligible listed expiry.
   weekdays. A holiday is never a rule day, so a skipped holiday Monday is not a
   missing entry. `missingRuleDays` lists rule days without an entry;
   `offRuleEntryDays` lists entry dates that are not rule days.
+- Impossible days: a rule day without an entry on which no trade could be opened
+  is listed in `impossibleRuleDays` (`count`, `byReason`, `sample` with date and
+  reason) and left out of `missingRuleDays` and its share.
+  `expiry_not_a_session`: under `selection: "exact"` a leg (`legDtes`) would
+  expire on a weekend or exchange holiday. `entry_after_early_close`: the entry
+  window starts after 13:00 on an early-close day. A day with an entry is never listed. An expiry on
+  a day of mourning (2018-12-05, 2025-01-09) had been listed and is not excused.
 - DTE is counted in calendar days from the open date to the front (earliest)
   leg expiry in the Option Omega legs column. An expiry without a year takes the
   open date's year, or the next year when it would fall before the open date.
