@@ -774,6 +774,7 @@ dataset fields. Time-of-day uses valid trade times independently of market cover
 | `paired_bootstrap_comparison` | Paired bootstrap intervals for two strategy runs                                                                                                                                                                                    |
 | `get_rule_calendar`           | Check entries against a stated entry rule: missing rule days, stated vs. actual DTE per year, entries outside the entry window                                                                                                      |
 | `get_sharpe_inference`        | PSR, DSR at N trials, expected max Sharpe, break-even N and MinTRL of marked daily returns (daily log) on fixed capital, or of the excess over a baseline block                                                                     |
+| `get_trade_inference`         | Mean net P&L per entry with a block-bootstrap interval, and its trend over the record                                                                                                                                               |
 | `get_benchmark_alpha`         | CAPM alpha vs a beta-matched underlying + T-bill (DTB3) benchmark with Newey-West (HAC) errors                                                                                                                                      |
 | `audit_fills`                 | Sample a strategy's Option Omega fills and compare each leg with the stored minute quotes at entry and exit; flag quote artifacts                                                                                                   |
 
@@ -859,6 +860,32 @@ best of N tries?" for one strategy, or for its daily excess over a baseline
   `confidence` (default 0.95); 0 when N = 1 fails, capped at 10^9
   (`breakEvenTrialsCapped`). `minTrl`: sessions needed for PSR to reach
   `confidence`; null when the Sharpe is not positive.
+
+### Trade inference
+
+`get_trade_inference` answers "how sure is the gain per trade, and does it
+decline over the years?" for one strategy. To compare two strategies use
+`paired_bootstrap_comparison`; for daily returns use `get_sharpe_inference`.
+
+- Input: `blockId`, `strategy`, an optional `dateRange` of open dates (a later
+  start, or the time since publication), `ciLevel` (default 0.95), `resamples`
+  (default 10,000) and `seed`.
+- Entries: log rows with the same open date and time are one entry, so a
+  strategy with one exit group per side is not counted twice. P&L is net of fees
+  in dollars at the size traded; `contractCounts` above 1 means that size and
+  edge are mixed. Trades without a close date are left out (`openTrades`).
+- `meanPerEntry` with its percentile interval `ci`: resampled circular blocks of
+  consecutive entry days, so trades that overlap stay together. A block holds
+  twice the median number of entry days within the longest holding period, at
+  least 4 (`blockEntryDays`).
+- `trend`: a straight line through the net P&L per entry against the open date.
+  `slopePerYear`, `endOfLine` (its value on the last entry day) and a two-sided
+  `pValue` from records whose blocks were moved over the unchanged dates.
+- Under 8 blocks (`minEntryDays`) the `status` is `underpowered`: `ci` bounds and
+  `trend` are null.
+- Limits: with strongly overlapping trades the interval is somewhat too narrow.
+  One extreme last year can tilt the line. Nothing is adjusted for having picked
+  the strategy among several.
 
 ### Benchmark alpha
 
