@@ -37,6 +37,16 @@ export const ruleCalendarInputSchema = z.object({
             "checked, not whether the entry took the first eligible listed expiry (the trade " +
             "log has no listing data).",
         ),
+      legDtes: z
+        .array(z.number().int().min(0))
+        .min(1)
+        .max(20)
+        .optional()
+        .describe(
+          "Stated DTE of every leg when the legs expire on different days (calendar spread: " +
+            "[5, 7]); the smallest must be dte. Default [dte]. Used under 'exact' to see " +
+            "whether every leg's expiry was a session.",
+        ),
       entryWindow: z
         .object({
           from: z.string().regex(HHMM).describe("Earliest entry time, HH:mm"),
@@ -85,7 +95,11 @@ const METHODOLOGY =
   "neither is counted inside or outside the window. With recordEnd, a rule day without an " +
   "entry whose earliest expiry (open date + dte calendar days) falls after recordEnd cannot " +
   "appear in the log; it is listed in unobservableRuleDays and left out of missingRuleDays " +
-  "and its share.";
+  "and its share. A rule day without an entry on which no trade could be opened is listed in " +
+  "impossibleRuleDays and also left out of missingRuleDays and its share: under 'exact' a leg " +
+  "(legDtes, default dte) would expire on a weekend or exchange holiday, or the entry window " +
+  "starts after 13:00 on an early-close day. An expiry on a day of mourning (2018-12-05, " +
+  "2025-01-09) had been listed and is not excused.";
 
 function pct(value: number | null): string {
   return value === null ? "n/a" : `${(value * 100).toFixed(1)}%`;
@@ -107,6 +121,14 @@ function summarize(strategy: string, report: RuleCalendarReport): string {
     parts.push(
       `${report.unobservableRuleDays.count} rule day(s) not checkable: the entry would expire ` +
         `after the record end ${report.unobservableRuleDays.recordEnd}`,
+    );
+  }
+  if (report.impossibleRuleDays.count > 0) {
+    const { count, byReason } = report.impossibleRuleDays;
+    parts.push(
+      `${count} rule day(s) not counted because no trade could be opened ` +
+        `(${byReason.expiry_not_a_session} expiry on a weekend or holiday, ` +
+        `${byReason.entry_after_early_close} entry after an early close)`,
     );
   }
   if (report.offRuleEntryDays.count > 0) {

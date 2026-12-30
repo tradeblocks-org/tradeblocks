@@ -260,7 +260,9 @@ describe("get_rule_calendar", () => {
       };
       const before = (await call("get_rule_calendar", args))
         .structuredContent as unknown as RuleCalendarReport;
-      expect(before.missingRuleDays.sample).toEqual(["2023-12-18"]);
+      // 2023-12-18 + 7 is Christmas: impossible, so not missing even without recordEnd.
+      expect(before.missingRuleDays.count).toBe(0);
+      expect(before.impossibleRuleDays.sample.map((d) => d.date)).toEqual(["2023-12-18"]);
       expect(before).not.toHaveProperty("unobservableRuleDays");
 
       const result = await call("get_rule_calendar", { ...args, recordEnd: "2023-12-18" });
@@ -281,6 +283,31 @@ describe("get_rule_calendar", () => {
       const bad = await call("get_rule_calendar", { ...args, recordEnd: "2023-02-30" });
       expect(bad.isError).toBe(true);
       expect(bad.content?.[0]?.text).toMatch(/recordEnd 2023-02-30 is not a calendar date/);
+    }, recordEndTradeLog());
+  });
+
+  it("says how many rule days could not be traded", async () => {
+    await withTools(async (call) => {
+      // 2023-11-20 + 7 is a session; 2023-12-18 + 7 is Christmas.
+      const result = await call("get_rule_calendar", {
+        blockId: "a5",
+        rule: { entryWeekdays: [1], dte: 7, selection: "exact" },
+        dateRange: { start: "2023-11-06", end: "2023-12-18" },
+        recordEnd: "2023-12-31",
+      });
+      const data = result.structuredContent as unknown as RuleCalendarReport;
+      expect(data.missingRuleDays).toEqual({ count: 0, share: 0, sample: [] });
+      expect(data.impossibleRuleDays.sample).toEqual([
+        { date: "2023-12-18", reason: "expiry_not_a_session" },
+      ]);
+      expect(result.content?.[0]?.text).toMatch(
+        /1 rule day\(s\) not counted because no trade could be opened \(1 expiry on a weekend or holiday, 0 entry after an early close\)/,
+      );
+      const bad = await call("get_rule_calendar", {
+        blockId: "a5",
+        rule: { entryWeekdays: [1], dte: 7, legDtes: [9], selection: "exact" },
+      });
+      expect(bad.isError).toBe(true);
     }, recordEndTradeLog());
   });
 });

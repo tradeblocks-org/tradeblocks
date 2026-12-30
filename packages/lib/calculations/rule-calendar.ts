@@ -10,6 +10,10 @@
  *   - A rule day is an XNYS session (calendar v2, 2013-2030) whose weekday is
  *     in the rule. An exchange holiday is never a rule day, so a skipped
  *     holiday Monday is not a missing entry.
+ *   - A rule day without an entry on which no trade could be opened is reported
+ *     apart from the missing ones (`impossibleRuleDays`): with an exact DTE a
+ *     leg would expire on a weekend or exchange holiday, or the entry window
+ *     starts after an early close.
  *   - DTE is counted in calendar days from the open date to the front expiry
  *     (the earliest leg expiry; for a calendar spread, the front leg).
  *   - Option Omega legs name an expiry without a year ("Mar 17"). The year is
@@ -25,7 +29,12 @@
  *     is invalid; neither is counted inside or outside the entry window.
  */
 
-import { enumerateXnysSessionsV2 } from "./xnys-session-calendar.ts";
+import {
+  XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH_V2,
+  enumerateXnysSessionsV2,
+  isEarlyCloseSessionV2,
+  isXnysSessionDateV2,
+} from "./xnys-session-calendar.ts";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -48,6 +57,12 @@ export interface EntryRule {
   /** Stated days to expiry of the front leg, in calendar days. */
   dte: number;
   selection: DteSelection;
+  /**
+   * Stated DTE of every leg, for a rule whose legs expire on different days
+   * (a calendar spread: `[5, 7]`); the smallest is `dte`. Default `[dte]`. Only
+   * used under "exact", to see whether every leg's expiry was a session.
+   */
+  legDtes?: number[];
   /** Inclusive entry window in the trade log's time zone, "HH:mm". */
   entryWindow?: { from: string; to: string };
 }
@@ -88,6 +103,9 @@ export const FIRST_LISTED_NOT_CHECKED_REASON =
   "whether an entry took the first eligible listed expiry cannot be checked. Only the " +
   "observed DTE is compared with the stated DTE.";
 
+/** Why no trade could be opened on a rule day. */
+export type ImpossibleRuleDayReason = "expiry_not_a_session" | "entry_after_early_close";
+
 export interface RuleCalendarReport {
   calendar: "xnys-v2";
   range: { from: string; through: string };
@@ -103,6 +121,16 @@ export interface RuleCalendarReport {
    * left out of `missingRuleDays` and of its share's denominator.
    */
   unobservableRuleDays?: { recordEnd: string; count: number; sample: string[] };
+  /**
+   * Rule days without an entry on which no trade could be opened. They are left
+   * out of `missingRuleDays` and of its share's denominator. A day with an entry
+   * is never listed: that trade was possible.
+   */
+  impossibleRuleDays: {
+    count: number;
+    byReason: Record<ImpossibleRuleDayReason, number>;
+    sample: { date: string; reason: ImpossibleRuleDayReason }[];
+  };
   offRuleEntryDays: { count: number; sample: string[] };
   dte: {
     selection: DteSelection;
@@ -249,6 +277,36 @@ function share(part: number, whole: number): number | null {
 }
 
 // ---------------------------------------------------------------------------
+// Days on which no trade could be opened
+// ---------------------------------------------------------------------------
+
+/** Close of an early-close day in ET, as in the replay tools. */
+const EARLY_CLOSE_TIME = "13:00";
+
+/** Days of mourning: closed at short notice, so options with that expiry had been listed. */
+const UNSCHEDULED_CLOSURES = new Set(["2018-12-05", "2025-01-09"]);
+
+function expiryWasListable(date: string): boolean {
+  if (UNSCHEDULED_CLOSURES.has(date)) return true;
+  // Past the calendar's end nothing is known, so nothing is excused.
+  if (date > XNYS_SESSION_CALENDAR_SUPPORTED_THROUGH_V2) return true;
+  return isXnysSessionDateV2(date);
+}
+
+function impossibleReason(date: string, rule: EntryRule): ImpossibleRuleDayReason | null {
+  if (
+    rule.selection === "exact" &&
+    (rule.legDtes ?? [rule.dte]).some((dte) => !expiryWasListable(addCalendarDays(date, dte)))
+  ) {
+    return "expiry_not_a_session";
+  }
+  if (rule.entryWindow && rule.entryWindow.from > EARLY_CLOSE_TIME && isEarlyCloseSessionV2(date)) {
+    return "entry_after_early_close";
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
 
@@ -263,7 +321,8 @@ function share(part: number, whole: number): number | null {
  * out of the log or closed on that day). A rule day without an entry whose
  * earliest expiry falls after it is reported in `unobservableRuleDays`, not
  * as missing. Throws RangeError for a recordEnd that is not a calendar date and
- * for an entry window that starts after it ends.
+ * for an entry window that starts after it ends and for `legDtes` whose
+ * smallest value is not `dte`.
  */
 export function buildRuleCalendar(
   trades: RuleCalendarTrade[],
@@ -278,6 +337,11 @@ export function buildRuleCalendar(
   if (rule.entryWindow && rule.entryWindow.from > rule.entryWindow.to) {
     throw new RangeError(
       `entryWindow from ${rule.entryWindow.from} is after to ${rule.entryWindow.to}`,
+    );
+  }
+  if (rule.legDtes && Math.min(...rule.legDtes) !== rule.dte) {
+    throw new RangeError(
+      `legDtes ${JSON.stringify(rule.legDtes)}: the smallest must be dte (${rule.dte}), the front leg`,
     );
   }
   const openDates = trades.map((t) => t.openDate).sort();
@@ -300,7 +364,13 @@ export function buildRuleCalendar(
   const unobservable =
     recordEnd === undefined ? [] : untraded.filter((d) => addCalendarDays(d, rule.dte) > recordEnd);
   const unobservableSet = new Set(unobservable);
-  const missing = untraded.filter((d) => !unobservableSet.has(d));
+  const observable = untraded.filter((d) => !unobservableSet.has(d));
+  const impossible = observable.flatMap((date) => {
+    const reason = impossibleReason(date, rule);
+    return reason === null ? [] : [{ date, reason }];
+  });
+  const impossibleSet = new Set(impossible.map((d) => d.date));
+  const missing = observable.filter((d) => !impossibleSet.has(d));
   const offRule = [...entryDates].filter((d) => !isRuleDay(d, sessions)).sort();
 
   const years = new Map<number, RuleCalendarYear>();
@@ -395,7 +465,7 @@ export function buildRuleCalendar(
     tradedRuleDays: ruleDays.length - untraded.length,
     missingRuleDays: {
       count: missing.length,
-      share: share(missing.length, ruleDays.length - unobservable.length),
+      share: share(missing.length, ruleDays.length - unobservable.length - impossible.length),
       sample: missing.slice(0, RULE_CALENDAR_SAMPLE_SIZE),
     },
     ...(recordEnd === undefined
@@ -407,6 +477,15 @@ export function buildRuleCalendar(
             sample: unobservable.slice(0, RULE_CALENDAR_SAMPLE_SIZE),
           },
         }),
+    impossibleRuleDays: {
+      count: impossible.length,
+      byReason: {
+        expiry_not_a_session: impossible.filter((d) => d.reason === "expiry_not_a_session").length,
+        entry_after_early_close: impossible.filter((d) => d.reason === "entry_after_early_close")
+          .length,
+      },
+      sample: impossible.slice(0, RULE_CALENDAR_SAMPLE_SIZE),
+    },
     offRuleEntryDays: {
       count: offRule.length,
       sample: offRule.slice(0, RULE_CALENDAR_SAMPLE_SIZE),
