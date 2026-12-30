@@ -162,6 +162,7 @@ const EXISTING_TOOL_NAMES = [
   "get_strategy_comparison",
   "get_strategy_profile",
   "get_tail_risk",
+  "get_trade_inference",
   "import_csv",
   "import_daily_dataset",
   "import_flat_file",
